@@ -96,13 +96,15 @@
       </div>
       <div class="vis-acts">
         <button id="btn_vis_rec" class="btn accent">识别</button>
-        <button id="btn_vis_save" class="btn">保存到历史</button>
+        <button id="btn_vis_rc" class="btn" title="识别参数：调整识别的 5 项阈值（拖动即时生效、自动保存）；再次点击关闭">识别参数</button>
         <button id="btn_vis_load" class="btn">加载到练习</button>
         
         <button id="btn_vis_vc" class="btn" title="算杀题模式：黑白子数不统一也可保存/加载，加载后自动 VCF/VCT 模拟">VC 模式</button>
         
         <button id="btn_vis_edit" class="btn">修改</button>
       </div>
+      
+      <div class="vis-rcbox" id="visRcBox" hidden></div>
       
       <div class="vis-codebar" id="visCodeBar" hidden>
         <span class="hint vcl" id="t_visCode">棋盘代码</span>
@@ -616,6 +618,7 @@
 
 <input id="file_vis" type="file" accept="image/*" multiple hidden>
 
+<!-- 单源引擎调用核心：解析/终局判定/候选排序/预算（与 worker importScripts 的同一份） -->
 <script src="calc.js"></script>
 </body>
 </html>

@@ -1007,6 +1007,75 @@ static bool VisionHttpScanImage(const unsigned char* img, int len, std::string& 
 static bool VisionScanImage(const unsigned char* img, int len, std::string& out);
 static bool VisionRecognize(const unsigned char* img, int len, int size, bool nosnap,
                             std::string& out);
+static bool VisionScanScreen(const std::string& body, std::string& out);
+
+// ★★ 2026-10-19（用户：「同样在识图中：点击屏幕截图，里面的自动吸附盘功能，调用连线的自动找盘的
+//   功能函数，这样会更快一点」＋「也在识图这个界面上添加一个识别参数……5 个调整参数（没有时间
+//   这个选项）」）：
+//   识图窗的「识别参数」= 连线那套同步识别阈值里的 5 项（**不含 interval**：识图是单次调用，
+//   不需要扫描节拍）。宿主写盘为单一权威（%TEMP%\GomokuTrainer.visrecog），启动读回；
+//   每次「自动吸附盘」把这 5 项随 "algo":"sync","recog":{...} 下发给视觉服务 —— 服务端自己抓屏
+//   （op=SCAN / HTTP /scan），省掉一次「整屏 PNG → 共享内存」的大往返，所以更快。
+static std::atomic<int> g_visRcGray(50);        // 灰度偏差(0-255)
+static std::atomic<int> g_visRcBlackOff(96);    // 黑色偏差(0-255)
+static std::atomic<int> g_visRcWhiteOff(96);    // 白色偏差(0-255)
+static std::atomic<int> g_visRcBlackPct(33);    // 黑色占比(0-100)
+static std::atomic<int> g_visRcWhitePct(33);    // 白色占比(0-100)
+
+static std::wstring VisRecogPrefFile() {
+  wchar_t tmp[MAX_PATH] = { 0 };
+  GetTempPathW(MAX_PATH, tmp);
+  return Join(std::wstring(tmp), L"GomokuTrainer.visrecog");
+}
+
+static void ClampVisRecog(int& gray, int& blackOff, int& whiteOff, int& blackPct, int& whitePct) {
+  auto clamp = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+  gray     = clamp(gray, 0, 255);
+  blackOff = clamp(blackOff, 0, 255);
+  whiteOff = clamp(whiteOff, 0, 255);
+  blackPct = clamp(blackPct, 0, 100);
+  whitePct = clamp(whitePct, 0, 100);
+}
+
+static std::string VisRecogJson() {
+  char b[192];
+  snprintf(b, sizeof(b),
+           "{\"gray_offset\":%d,\"black_offset\":%d,\"white_offset\":%d,"
+           "\"black_percent\":%d,\"white_percent\":%d}",
+           g_visRcGray.load(), g_visRcBlackOff.load(), g_visRcWhiteOff.load(),
+           g_visRcBlackPct.load(), g_visRcWhitePct.load());
+  return std::string(b);
+}
+
+static void LoadVisRecogPrefs() {
+  FILE* f = _wfopen(VisRecogPrefFile().c_str(), L"rb");
+  if (!f) return;
+  char buf[64] = { 0 };
+  size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+  fclose(f);
+  int gr = 50, bo = 96, wo = 96, bp = 33, wp = 33;
+  if (n == 0 || sscanf(buf, "%d|%d|%d|%d|%d", &gr, &bo, &wo, &bp, &wp) < 1) return;
+  ClampVisRecog(gr, bo, wo, bp, wp);
+  g_visRcGray.store(gr);
+  g_visRcBlackOff.store(bo);
+  g_visRcWhiteOff.store(wo);
+  g_visRcBlackPct.store(bp);
+  g_visRcWhitePct.store(wp);
+  LogMsg("[vis] loaded recog params: " + VisRecogJson());
+}
+
+static void SaveVisRecogPrefs() {
+  std::string line = std::to_string(g_visRcGray.load()) + "|" +
+                     std::to_string(g_visRcBlackOff.load()) + "|" +
+                     std::to_string(g_visRcWhiteOff.load()) + "|" +
+                     std::to_string(g_visRcBlackPct.load()) + "|" +
+                     std::to_string(g_visRcWhitePct.load());
+  FILE* f = _wfopen(VisRecogPrefFile().c_str(), L"wb");
+  if (!f) return;
+  fwrite(line.data(), 1, line.size(), f);
+  fflush(f);                        // flush now: survives a hard kill
+  fclose(f);
+}
 
 static bool VselScanRect(const std::string& s, RECT& out, double& stepOut) {
   stepOut = 0;
@@ -1060,61 +1129,80 @@ static void VselAutoScan(HWND h) {
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     RECT rc = { vx, vy, vx + vw, vy + vh };
-    std::vector<unsigned char> png = CaptureRectPng(rc);
-    do {
-      if (png.empty()) break;
-      std::string out;
-      
-      if (!VisionScanImage(png.data(), (int)png.size(), out)) {
-        std::wstring exe = FindVisionExe();
-        if (exe.empty()) break;
-        wchar_t tmp[MAX_PATH] = { 0 };
-        GetTempPathW(MAX_PATH, tmp);
-        std::wstring imgPath = Join(std::wstring(tmp),
-                                    L"gbvis-snap-" + std::to_wstring(GetCurrentProcessId()) + L".png");
-        {
-          FILE* f = _wfopen(imgPath.c_str(), L"wb");
-          if (!f) break;
-          fwrite(png.data(), 1, png.size(), f);
-          fclose(f);
+    std::string out;
+    RECT br;
+    double step = 0;
+    bool got = false;
+    // ★★ 2026-10-19（用户：「自动吸附盘功能，调用连线的自动找盘的功能函数，这样会更快一点」）：
+    //   首选「连线自动找盘」那条路 —— 请求交给视觉服务、由**服务端自己抓屏**（op=SCAN / HTTP /scan），
+    //   省掉一次「整屏 PNG → 共享内存 + 服务端解码」的大往返。带 algo=sync + 5 项识别参数，
+    //   与连线窗同一套口径；exclude 把本浮窗那条标题栏挖掉（它压着棋盘上沿，会干扰找盘）。
+    //   拿不到棋盘再回退下面的图像路径（原有逻辑，保证可用性）。
+    {
+      RECT wr;
+      GetWindowRect(h, &wr);
+      std::string body = std::string("{\"size\":15,\"algo\":\"sync\",\"recog\":") +
+                         VisRecogJson() +
+                         ",\"exclude\":[{\"x\":" + std::to_string(wr.left) +
+                         ",\"y\":" + std::to_string(wr.top) +
+                         ",\"w\":" + std::to_string((long long)(wr.right - wr.left)) +
+                         ",\"h\":" + std::to_string(VSEL_TITLE_H) + "}]}";
+      if (VisionScanScreen(body, out) && VselScanRect(out, br, step)) got = true;
+      else out.clear();
+    }
+    if (!got) {
+      std::vector<unsigned char> png = CaptureRectPng(rc);
+      do {
+        if (png.empty()) break;
+        if (!VisionScanImage(png.data(), (int)png.size(), out)) {
+          std::wstring exe = FindVisionExe();
+          if (exe.empty()) break;
+          wchar_t tmp[MAX_PATH] = { 0 };
+          GetTempPathW(MAX_PATH, tmp);
+          std::wstring imgPath = Join(std::wstring(tmp),
+                                      L"gbvis-snap-" + std::to_wstring(GetCurrentProcessId()) + L".png");
+          {
+            FILE* f = _wfopen(imgPath.c_str(), L"wb");
+            if (!f) break;
+            fwrite(png.data(), 1, png.size(), f);
+            fclose(f);
+          }
+          std::wstring cmd = L"\"" + exe + L"\" --scan-image \"" + imgPath + L"\"";
+          std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(0);
+          SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+          HANDLE rd = nullptr, wr = nullptr;
+          if (!CreatePipe(&rd, &wr, &sa, 0)) { DeleteFileW(imgPath.c_str()); break; }
+          SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+          STARTUPINFOW si = {};
+          si.cb = sizeof(si);
+          si.dwFlags = STARTF_USESTDHANDLES;
+          si.hStdOutput = wr; si.hStdError = wr;
+          PROCESS_INFORMATION pi = {};
+          std::wstring cwd = exe.substr(0, exe.find_last_of(L"\\/"));
+          BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW, nullptr, cwd.c_str(), &si, &pi);
+          CloseHandle(wr);
+          if (!ok) { CloseHandle(rd); DeleteFileW(imgPath.c_str()); break; }
+          CloseHandle(pi.hThread);
+          if (g_job) AssignProcessToJobObject(g_job, pi.hProcess);   
+          char buf[4096];
+          DWORD n = 0;
+          while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n > 0) out.append(buf, n);
+          CloseHandle(rd);
+          if (WaitForSingleObject(pi.hProcess, 15000) != WAIT_OBJECT_0)
+            TerminateProcess(pi.hProcess, 1);
+          CloseHandle(pi.hProcess);
+          DeleteFileW(imgPath.c_str());
         }
-        std::wstring cmd = L"\"" + exe + L"\" --scan-image \"" + imgPath + L"\"";
-        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(0);
-        SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
-        HANDLE rd = nullptr, wr = nullptr;
-        if (!CreatePipe(&rd, &wr, &sa, 0)) { DeleteFileW(imgPath.c_str()); break; }
-        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-        STARTUPINFOW si = {};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdOutput = wr; si.hStdError = wr;
-        PROCESS_INFORMATION pi = {};
-        std::wstring cwd = exe.substr(0, exe.find_last_of(L"\\/"));
-        
-        BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
-                                 CREATE_NO_WINDOW, nullptr, cwd.c_str(), &si, &pi);
-        CloseHandle(wr);
-        if (!ok) { CloseHandle(rd); DeleteFileW(imgPath.c_str()); break; }
-        CloseHandle(pi.hThread);
-        if (g_job) AssignProcessToJobObject(g_job, pi.hProcess);   
-        char buf[4096];
-        DWORD n = 0;
-        while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n > 0) out.append(buf, n);
-        CloseHandle(rd);
-        if (WaitForSingleObject(pi.hProcess, 15000) != WAIT_OBJECT_0)
-          TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hProcess);
-        DeleteFileW(imgPath.c_str());
-      }
-      RECT br;
-      double step = 0;
-      if (VselScanRect(out, br, step)) {
-        g_vselStep = step;                   
-        br.left += vx; br.right += vx; br.top += vy; br.bottom += vy;   
-        RECT* rp = new RECT(br);
-        if (!PostMessageW(h, VSEL_WM_SNAP, 0, (LPARAM)rp)) delete rp;   
-      }
-    } while (0);
+        if (VselScanRect(out, br, step)) got = true;
+      } while (0);
+    }
+    if (got) {
+      g_vselStep = step;                   
+      br.left += vx; br.right += vx; br.top += vy; br.bottom += vy;   
+      RECT* rp = new RECT(br);
+      if (!PostMessageW(h, VSEL_WM_SNAP, 0, (LPARAM)rp)) delete rp;   
+    }
     g_vselAutoBusy = false;
   }).detach();
 }
@@ -1665,6 +1753,7 @@ static bool VisionHttpRecognize(const unsigned char* img, int len, int size, boo
 namespace {
 
 constexpr DWORD kVisPipeShmSize = 64u * 1024 * 1024;   
+constexpr unsigned char VISOP_SCAN = 2;                 
 constexpr unsigned char VISOP_SCAN_IMAGE = 3;           
 constexpr unsigned char VISOP_RECOGNIZE = 4;
 
@@ -1815,12 +1904,78 @@ bool VisPipeCall(int idx, unsigned char opcode, const unsigned char* img, int im
   return ok;
 }
 
+// ★★ 2026-10-19（用户：「自动吸附盘功能，调用连线的自动找盘的功能函数，这样会更快一点」）：
+//   与连线窗同款的「无图像扫描」调用：载荷只有一段 JSON body（不携带任何 PNG），抓屏由
+//   视觉服务自己完成（vision 侧 OP_SCAN → ScanDirect → scanOnce(nullptr,…)）。
+//   服务端回复里带 found / board_rect / geometry / 黑白子，调用方按需取用。
+static bool VisScanCall(const std::string& body, std::string& out) {
+  VisPipeCtx& c = g_vpipe[1];                           
+  EnterCriticalSection(&c.cs);
+  bool ok = false;
+  std::string resp;
+  for (int attempt = 0; attempt < 2 && !ok; ++attempt) {  
+    if (!c.pipe && !VisPipeConnect(c, 1)) break;          
+    std::vector<unsigned char> pl;
+    unsigned blen = (unsigned)body.size();
+    pl.insert(pl.end(), (unsigned char*)&blen, (unsigned char*)&blen + 4);
+    if (blen) pl.insert(pl.end(), body.begin(), body.end());
+    unsigned char hdr[12];
+    if (VisPipeFrame(c.pipe, VISOP_SCAN, pl.data(), (unsigned)pl.size(), true) &&
+        VisPipeIo(c.pipe, hdr, 12, false) && memcmp(hdr, "GBV1", 4) == 0) {
+      unsigned plen = 0;
+      memcpy(&plen, hdr + 8, 4);
+      if (plen >= 8 && plen <= 64u * 1024 * 1024) {
+        std::vector<unsigned char> rp(plen);
+        if (VisPipeIo(c.pipe, rp.data(), plen, false)) {
+          unsigned status = 0, rlen = 0;
+          memcpy(&status, rp.data(), 4);
+          memcpy(&rlen, rp.data() + 4, 4);
+          if (status == 0 && rlen + 8 == plen) {
+            resp.assign((const char*)rp.data() + 8, rlen);
+            ok = true;
+          } else if (status == 2) {
+            break;                                       
+          }
+        }
+      }
+    }
+    if (!ok) {                                           
+      DisconnectNamedPipe(c.pipe); CloseHandle(c.pipe);
+      c.pipe = nullptr; c.hello = false;
+    }
+  }
+  if (ok) out = std::move(resp);
+  LeaveCriticalSection(&c.cs);
+  return ok;
+}
+
 }  
 
 static bool VisionScanImage(const unsigned char* img, int len, std::string& out) {
   if (TestFlag("GB_NO_VISION_HTTP")) return false;
   if (len > 0 && VisPipeCall(1, VISOP_SCAN_IMAGE, img, len, std::string(), out)) return true;
   return VisionHttpScanImage(img, len, out);
+}
+
+// ★★ 2026-10-19：识图「自动吸附盘」的快车道 —— 首个实现是命名管道（省一次整屏 PNG 往返），
+//   管道不可用/未起服务时退到 HTTP /scan（同样是服务端自己抓屏，只是多一趟 HTTP 头）。
+static bool VisionHttpScanJson(const std::string& body, std::string& out) {
+  if (TestFlag("GB_NO_VISION_HTTP")) return false;
+  EnsureVisionServer();
+  int code = 0;
+  std::string resp = VisionHttpPost(VisionScanPort(), L"/scan", body,
+                                    L"Content-Type: application/json", &code);
+  if (code != 200) return false;
+  if (resp.empty() || resp[0] != '{') return false;
+  if (resp.find("\"found\"") == std::string::npos) return false;
+  out = std::move(resp);
+  return true;
+}
+
+static bool VisionScanScreen(const std::string& body, std::string& out) {
+  if (TestFlag("GB_NO_VISION_HTTP")) return false;
+  if (VisScanCall(body, out)) return true;
+  return VisionHttpScanJson(body, out);
 }
 
 static bool VisionRecognize(const unsigned char* img, int len, int size, bool nosnap,
@@ -2014,9 +2169,16 @@ static int ThreadsDefault() {
   if (t < 1) t = 1;
   return t;
 }
+// ★★ 2026-10-18（用户：「线程多于核心…要齐心协力，而不是相互打架」）：n-4 -> n-2。
+//   实测（AMD 8845H 8C16T，交错 4 轮冷启动，同一盘面 2000ms）：
+//     t=10 -> 2879K nps / depth 22（最差：比物理核多、又没多到占满 SMT，被 Windows 撒成两两同核）
+//     t=12 -> 3567K / d29
+//     t=16 -> 4678K / d30（满 SMT，每个 LP 一个线程，天然一一对应）
+//   两端快、中间慢。这里留 2 个逻辑核给识别进程（GomokuVision 钉住 + HIGH）。
 static int ThreadsMax() {
   int n = CpuCount();
-  int sub = (n >= 16) ? 4 : ((n >= 8) ? 2 : 1);
+  if (n < 1) n = 1;
+  int sub = (n >= 8) ? 2 : 1;
   int t = n - sub;
   if (t < 1) t = 1;
   return t;
@@ -2900,11 +3062,16 @@ static void HttpUiServer() {
                         name.find('/') == std::string::npos && name.find('\\') == std::string::npos &&
                         name.find('.') != std::string::npos;
           if (nameOk) {
-            std::wstring enc = Join(Join(ExeDir(), L"calc"), Utf8ToWide(name) + L".enc");
-            if (FileExists(enc) && gbCalcReadEncFile(enc, body)) {
+            // ★ 2026-10-19：先取单一 ui.pak（二进制容器），再回退老的 <name>.enc，最后明文
+            std::wstring dir = Join(ExeDir(), L"calc");
+            std::wstring enc = Join(dir, Utf8ToWide(name) + L".enc");
+            std::vector<uint8_t> dec;
+            if (gbCalcReadUiPak(Join(dir, L"ui.pak"), name, dec)) {
+              body.assign(dec.begin(), dec.end());
+            } else if (FileExists(enc) && gbCalcReadEncFile(enc, body)) {
               
             } else {
-            std::ifstream f(Join(Join(ExeDir(), L"calc"), Utf8ToWide(name)), std::ios::binary);
+            std::ifstream f(Join(dir, Utf8ToWide(name)), std::ios::binary);
             if (f) body.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
           }
           
@@ -3028,6 +3195,29 @@ static std::wstring AiMimeFor(const std::wstring& p) {
   return L"application/octet-stream";
 }
 
+// ★ 2026-10-19（用户：「有的电脑会 360 误杀，导致软件打不开」）：
+//   UI 包（calc/ui.pak）被杀软隔离时，宿主原来只会 404 → 用户对着白屏，完全不知道发生了什么。
+//   这里内置一张极简诊断页：把「文件没了 / 被隔离 / 怎么办」直接写在窗口里。
+static const char* kUiMissingHtml =
+  "<!doctype html><meta charset=\"utf-8\"><title>\xE7\x95\x8C\xE9\x9D\xA2\xE7\xBC\xBA\xE5\xA4\xB1</title>"
+  "<style>html,body{height:100%;margin:0;background:#1b1f24;color:#e6edf3;"
+  "font:15px/1.7 'Segoe UI','Microsoft YaHei',sans-serif;display:flex;align-items:center;"
+  "justify-content:center}main{max-width:34rem;padding:2rem;border:1px dashed #3d444d;"
+  "border-radius:12px}h1{font-size:1.15rem;margin:0 0 .6rem;color:#e5534b}p{margin:.4rem 0;color:#c9d1d9}"
+  "code{background:#262c34;padding:.1rem .35rem;border-radius:5px}</style>"
+  "<main><h1>\xE7\x95\x8C\xE9\x9D\xA2\xE8\xB5\x84\xE6\xBA\x90\xE7\xBC\xBA\xE5\xA4\xB1</h1>"
+  "<p>\xE7\xA8\x8B\xE5\xBA\x8F\xE6\x89\xBE\xE4\xB8\x8D\xE5\x88\xB0 <code>calc\\ui.pak</code>"
+  "\xEF\xBC\x88\xE7\x95\x8C\xE9\x9D\xA2\xE8\xB5\x84\xE6\xBA\x90\xE5\x8C\x85\xEF\xBC\x89\xE3\x80\x82</p>"
+  "<p>\xE5\xB8\xB8\xE8\xA7\x81\xE5\x8E\x9F\xE5\x9B\xA0\xEF\xBC\x9A\xE5\xAE\x89\xE5\x85\xA8\xE8\xBD\xAF\xE4\xBB\xB6"
+  "\xEF\xBC\x88\xE5\xA6\x82 360\xE3\x80\x81\xE9\x82\x81\xE6\x8A\xA4\xEF\xBC\x89\xE5\xB0\x86\xE5\xAE\x83\xE9\x9A\x94"
+  "\xE7\xA6\xBB\xE6\x88\x96\xE5\x88\xA0\xE9\x99\xA4\xEF\xBC\x8C\xE6\x88\x96\xE5\x8D\x87\xE7\xBA\xA7\xE5\xAE\x89"
+  "\xE8\xA3\x85\xE6\x97\xB6\xE6\xAE\x8B\xE7\x95\x99\xE4\xBA\x86\xE6\x97\xA7\xE7\x9B\xAE\xE5\xBD\x95\xE3\x80\x82</p>"
+  "<p>\xE5\xA4\x84\xE7\x90\x86\xEF\xBC\x9A\xE6\x8A\x8A\xE5\xAE\x89\xE8\xA3\x85\xE7\x9B\xAE\xE5\xBD\x95\xE5\x8A\xA0"
+  "\xE5\x85\xA5\xE6\x9D\x80\xE8\xBD\xAF\xE7\x99\xBD\xE5\x90\x8D\xE5\x8D\x95\xEF\xBC\x8C\xE7\x84\xB6\xE5\x90\x8E"
+  "\xE9\x87\x8D\xE8\xA3\x85\xE4\xB8\x80\xE6\xAC\xA1\xE5\x8D\xB3\xE5\x8F\xAF\xE3\x80\x82</p>"
+  "<p style=\"opacity:.7\">UI package missing. Whitelist the install folder in your antivirus, "
+  "then reinstall.</p></main>";
+
 class ResHandler : public Cb<ICoreWebView2WebResourceRequestedEventHandler> {
  public:
   HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) override {
@@ -3099,8 +3289,11 @@ class ResHandler : public Cb<ICoreWebView2WebResourceRequestedEventHandler> {
     std::vector<uint8_t> content;
     bool ok = false;
     const char* how = "none";
+    // ★ 2026-10-19：优先单一 ui.pak（二进制容器，见 ui_crypto.h 头注释）；老包仍回退 .enc，
+    //   最后回退明文（开发态直接改 ui/ 里的源文件时走这条）。
     std::wstring enc = Join(UiDir(), path + L".enc");
-    if (FileExists(enc) && gbCalcReadEncFile(enc, content)) { ok = true; how = "enc"; }
+    if (gbCalcReadUiPak(Join(UiDir(), L"ui.pak"), WideToUtf8(path), content)) { ok = true; how = "pak"; }
+    else if (FileExists(enc) && gbCalcReadEncFile(enc, content)) { ok = true; how = "enc"; }
     else if (FileExists(enc)) { how = "enc-decrypt-FAILED"; }
     if (!ok) {
       std::wstring plain = Join(UiDir(), path);
@@ -3111,6 +3304,14 @@ class ResHandler : public Cb<ICoreWebView2WebResourceRequestedEventHandler> {
     }
     if (!ok || content.empty()) {
       
+      // ★ 2026-10-19：calc.html 拿不到 ⇒ 给内置诊断页（白屏最难排查，也最像「软件打不开」）
+      if (path == L"calc.html") {
+        std::string page(kUiMissingHtml);
+        LogMsg("[res] calc.html MISSING -> built-in notice page (ui.pak 被隔离/删除？)");
+        RespondMem(args, 200, L"OK", L"text/html; charset=utf-8", L"Cache-Control", L"no-store",
+                   std::vector<uint8_t>(page.begin(), page.end()));
+        return S_OK;
+      }
       LogMsg("[res] MISS " + WideToUtf8(path) + " (404)");
       RespondMem(args, 404, L"Not Found", L"text/plain", L"Cache-Control", L"no-store", {});
       return S_OK;
@@ -4903,6 +5104,9 @@ class VisMsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
       RevealVisPage();
       SetVisBackground(JsonStrAfter(s, "\"bg\":"));
       LogMsg("[vis] vision page ready");
+      // ★★ 2026-10-19：把宿主那份「识别参数」（单一权威）回填给识图页 —— 页面打开「识别参数」
+      //   时显示的必须是磁盘上正在生效的那一份，而不是出厂默认。
+      PostToVisPage("{\"type\":\"visRecog\",\"recog\":" + VisRecogJson() + "}");
       if (!g_visPending.empty()) {
         std::string p = g_visPending;
         g_visPending.clear();
@@ -4919,6 +5123,26 @@ class VisMsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
     
     if (s.find("\"openImage\"") != std::string::npos) {
       OpenImageFromPage(s);
+      return S_OK;
+    }
+    
+    if (s.find("\"visRecogPreview\"") != std::string::npos) {
+      // ★★ 2026-10-19（用户：「也在识图界面上添加一个识别参数……5 个调整参数」）：
+      //   滑动条/数字框/「通用」一动就发一条 —— 宿主写进有效参数**并立即落盘**
+      //   （单一权威：磁盘上那份恒等于屏幕上正在生效的那份，关软件再打开不会回退默认）。
+      int gr = JsonIntAfter(s, "\"gray_offset\":");   if (gr < 0) gr = g_visRcGray.load();
+      int bo = JsonIntAfter(s, "\"black_offset\":");  if (bo < 0) bo = g_visRcBlackOff.load();
+      int wo = JsonIntAfter(s, "\"white_offset\":");  if (wo < 0) wo = g_visRcWhiteOff.load();
+      int bp = JsonIntAfter(s, "\"black_percent\":"); if (bp < 0) bp = g_visRcBlackPct.load();
+      int wp = JsonIntAfter(s, "\"white_percent\":"); if (wp < 0) wp = g_visRcWhitePct.load();
+      ClampVisRecog(gr, bo, wo, bp, wp);
+      g_visRcGray.store(gr);
+      g_visRcBlackOff.store(bo);
+      g_visRcWhiteOff.store(wo);
+      g_visRcBlackPct.store(bp);
+      g_visRcWhitePct.store(wp);
+      SaveVisRecogPrefs();
+      LogMsg("[vis] recog params: " + VisRecogJson());
       return S_OK;
     }
     
@@ -5334,6 +5558,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
   }
   
   LoadUiPrefs();
+  LoadVisRecogPrefs();          // ★ 2026-10-19：识图「识别参数」5 项阈值（宿主单一权威）
   g_hwnd = CreateWindowExW(0, kCls, kTitle,
                            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                            x, y, w, h, nullptr, nullptr, hInst, nullptr);

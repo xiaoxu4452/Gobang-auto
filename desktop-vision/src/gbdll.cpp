@@ -203,6 +203,78 @@ int GbvRecognizeJson(const char* req, int reqLen, char* out, int cap) {
             std::lock_guard<std::mutex> lk(g_mu);
             result = recognizeWulin(geo ? *geo : Json::makeObj(),
                                     win ? *win : Json::makeObj(), size);
+        } else if (reqJson.strOr("algo", "") == "sync") {
+            // ★ 2026-10-19：识图走「新的视觉引擎」——自制定位(findBoardRects+refineGrid) + 同步读子。
+            //   旧的 recognize()（暗细节投影/格轴那套）是另一条算法链，识图页的 5 项阈值对它完全无效，
+            //   这正是「拖动识别参数没有任何变化」的根因。此处改为和连线窗同一条 scanOnce 链，并用
+            //   forceSync=true 让单帧图片也直接进 sync 分支（单帧等不到「上一帧锁定几何」）。
+            std::string image = reqJson.strOr("image", "");
+            if (image.compare(0, 5, "data:") == 0) {
+                size_t p = image.find("base64,");
+                if (p != std::string::npos) image = image.substr(p + 7);
+            }
+            std::vector<unsigned char> raw;
+            base64Decode(image, raw);
+            cv::Mat decoded = cv::imdecode(raw, cv::IMREAD_COLOR);
+            if (decoded.empty()) return -1;
+            cv::Mat rgb;
+            cv::cvtColor(decoded, rgb, cv::COLOR_BGR2RGB);
+
+            // 参数归一化口径与 ScanDirect 的 algo=sync 完全一致（非正值回落默认）。
+            auto norm = [](int v, int fb) { return v > 0 ? v : fb; };
+            SyncRecogParams syncP;
+            const Json* rc = reqJson.find("recog");
+            if (rc && rc->type == Json::OBJ) {
+                syncP.grayOffset   = norm((int)rc->numOr("gray_offset",   50), 50);
+                syncP.blackOffset  = norm((int)rc->numOr("black_offset",  96), 96);
+                syncP.whiteOffset  = norm((int)rc->numOr("white_offset",  96), 96);
+                syncP.blackPercent = norm((int)rc->numOr("black_percent", 33), 33);
+                syncP.whitePercent = norm((int)rc->numOr("white_percent", 33), 33);
+            }
+            std::lock_guard<std::mutex> lk(g_mu);
+            ScanResult res = scanOnce(&rgb, size, ScanHint{}, {}, false, nullptr, nullptr,
+                                      &syncP, /*forceSync*/true);
+            if (res.ok) res.diag.set("algo", Json::makeStr("sync"));
+
+            // ★★ 2026-10-19（用户：「识图不太智能，明明能识别却没识别出来，优化图片适应性」）：
+            //   **几何校验兜底**。sync 链要求棋盘正放（网格线必须与坐标轴平行）；旋转 3° 以上、
+            //   拍屏照片、透视变形会让 refineGrid 定出一个"假网格" —— found=true、liveness≈0、
+            //   棋子全在错的位置（实测：旋转 3° 时 sync 读出 0 黑 14 白，实际 10 黑 10 白）。
+            //   这时改用旧识别器（投影 + 部分格点，对旋转容忍得多）再算一遍，谁读出的子多用谁。
+            //   触发条件：没找到盘，或 liveness < 0.15。细线图 liveness 也可能偏低，所以还要求
+            //   旧识别器**真的读出了子**且数量不少于 sync，才允许接管。
+            bool usedLegacy = false;
+            {
+                const Json* lv = res.diag.find("liveness");
+                const double live = (lv && lv->type == Json::NUM) ? lv->num : 1.0;
+                if (!res.found || live < 0.15) {
+                    Json legacy = recognize(image, size, true);
+                    const Json* lb = legacy.find("black");
+                    const Json* lw = legacy.find("white");
+                    const int lbn = (lb && lb->type == Json::ARR) ? (int)lb->arr.size() : 0;
+                    const int lwn = (lw && lw->type == Json::ARR) ? (int)lw->arr.size() : 0;
+                    const int lc = lbn + lwn;
+                    const int sbn = (int)res.black.size();
+                    const int swn = (int)res.white.size();
+                    const int sc = sbn + swn;
+                    const int lim = size * size * 3 / 5;
+                    auto sane = [&](int b, int w) { const int t = b + w; return t > 0 && t <= lim; };
+                    auto broken = [&](int b, int w) {
+                        const int t = b + w, d = (b > w) ? (b - w) : (w - b);
+                        return b == 0 || w == 0 || t > lim || d > 6;
+                    };
+                    const bool legacyOk = legacy.boolOr("ok", false) && lc > 0 &&
+                        (!res.found || (sane(lbn, lwn) && (broken(sbn, swn) || lc > sc)));
+                    if (legacyOk && legacy.type == Json::OBJ) {
+                        legacy.set("fell_back", Json::makeBool(true));
+                        legacy.set("live", Json::makeNum(live));
+                        legacy.set("sync_stones", Json::makeInt(sc));
+                        result = legacy;
+                        usedLegacy = true;
+                    }
+                }
+            }
+            if (!usedLegacy) result = ScanResultJson(res);
         } else {
             std::string image = reqJson.strOr("image", "");
             bool allowSnap = !reqJson.boolOr("nosnap", false);

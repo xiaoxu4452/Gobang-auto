@@ -623,6 +623,7 @@ tagDefend: '扫描分析', tagCalc: '计算评估', tagNbest: '多点分析',
       '按塔拉山口-10 走满 5 手开局，才可以评估到 5 个平衡点。',
     ],
     anBalNoEngine: '平衡子不可用（原生平衡引擎没应答）—— 已按「绝不用对弈引擎顶替平衡点」的口径空手返回，请稍后重试',
+    anBalNoFit: '官方平衡窗口未通过：最佳候选 |评估| = {v} ＞ 50，本局面没有可用的平衡点',
     anBalFail: '平衡搜索失败：',
     anBalnSet: '平衡点数已设为 {n}（空盘固定 3）',
     anBalnHint: '平衡点数（1 或 2；空盘固定 3）',
@@ -1239,6 +1240,7 @@ tagDefend: 'Defence scan', tagCalc: 'Evaluate', tagNbest: 'N-best',
       'Under Taraguchi-10 (a 5-move opening) you may evaluate up to 5 points.',
     ],
     anBalNoEngine: 'Balance sub-engine unavailable (native balance search did not answer) — returned empty rather than substituting the playing engine for balance points; retry shortly',
+    anBalNoFit: 'Outside the official balance window: best candidate |eval| = {v} > 50, so this position has no balanced point',
     anBalFail: 'Balance search failed: ',
     anBalnSet: 'Balance point count set to {n} (3 fixed on empty board)',
     anBalnHint: 'Balance point count (1 or 2; 3 fixed on an empty board)',
@@ -2107,23 +2109,10 @@ function dbDrawBoardText(ctx, pad, gap) {
   if (!list.length) return;
   ctx.save();
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
-  var maxW = gap * 0.72;
   list.forEach(function (mk) {
     if (!mk || !(mk.x >= 0) || !(mk.x < N) || !(mk.y >= 0) || !(mk.y < N)) return;
     if (G.board[mk.y] && G.board[mk.y][mk.x]) return;
     var px = pad + mk.x * gap, py = pad + mk.y * gap;
-    // YixinBoard refresh_board_at(): 库着法提示点用「行棋方」颜色
-    // （其 pixbuf 索引 12 / 13 = 黑点 / 白点），与评估圆无关。
-    var whiteToMove = (curColor() === 2);
-    ctx.beginPath();
-    ctx.arc(px, py, Math.max(2.2, gap * 0.09), 0, Math.PI * 2);
-    ctx.fillStyle = whiteToMove ? '#ffffff' : '#000000';
-    ctx.fill();
-    if (whiteToMove) {
-      ctx.lineWidth = Math.max(0.8, gap * 0.016);
-      ctx.strokeStyle = 'rgba(0,0,0,.62)';
-      ctx.stroke();
-    }
     var txt = dbClipText(mk.t);
     if (!txt) return;
     var chars = Array.from(txt);
@@ -2131,16 +2120,17 @@ function dbDrawBoardText(ctx, pad, gap) {
     var hasHan = /[\u3400-\u9fff]/.test(txt);
     var lines = (hasHan && chars.length > 2)
       ? [chars.slice(0, 2).join(''), chars.slice(2).join('')] : [txt];
-    var longest = lines.reduce(function (a, s) { return Math.max(a, Array.from(s).length); }, 1);
-    // 打开库里的纯数字/胜率/打点注释比汉字小一档（参考 YixinBoard 的显示）。
+    // 纯数字 / 胜率 / 带 * ? + - 的标记都按「尽量大、装得下」来排，不再固定压小一档。
     var numeric = /^[0-9*?+\-.%]+$/.test(txt);
-    var fs = Math.min(gap * (numeric ? 0.31 : 0.42), gap * 0.62 / longest);
-    fs = Math.max(7, Math.min(fs, numeric ? 13 : 18));
+    var maxW = gap * (numeric ? 0.86 : 0.72);
+    var fs = Math.min(numeric ? 17 : 18, gap * (numeric ? 0.44 : 0.46));
     if (lines.length > 1) fs = Math.min(fs, gap * 0.30);
-    ctx.font = '700 ' + fs.toFixed(1) + 'px "Segoe UI",system-ui,sans-serif';
-    while (ctx.measureText(lines[0]).width > maxW && fs > 7) {
-      fs -= 0.5; ctx.font = '700 ' + fs.toFixed(1) + 'px "Segoe UI",system-ui,sans-serif';
-    }
+    var setFont = function () { ctx.font = '700 ' + fs.toFixed(1) + 'px "Segoe UI",system-ui,sans-serif'; };
+    setFont();
+    var widest = function () {
+      return lines.reduce(function (a, s) { return Math.max(a, ctx.measureText(s).width); }, 0);
+    };
+    while (widest() > maxW && fs > 8) { fs -= 0.5; setFont(); }
     // 胜率颜色按数值分档记录：高=蓝紫 / 中=蓝 / 低=蓝白（恢复上一步的解析表现）。
     // 普通注释统一青色，不再随行棋方变色，避免黑子上出现看不清的白字。
     var pct = String(txt).match(/(-?\d+(?:\.\d+)?)%/);
@@ -2149,8 +2139,8 @@ function dbDrawBoardText(ctx, pad, gap) {
       var pv = parseFloat(pct[1]);
       ink = pv >= 60 ? '#6366f1' : (pv >= 30 ? '#38bdf8' : '#bae6fd');
     }
-    // 文字右移，避免盖住中央的提示点；多行时整体上下错开。
-    var tx = px + (lines.length > 1 ? gap * 0.20 : gap * 0.24);
+    // 文字直接居中在交叉点上；不再画库着法提示圆点。
+    var tx = px;
     ctx.lineWidth = Math.max(1.6, fs * 0.22);
     ctx.strokeStyle = 'rgba(255,255,255,.96)';
     for (var li = 0; li < lines.length; li++) {
@@ -2818,27 +2808,27 @@ var LIVE_MARK_PAL = [
 function drawRingLabels(ctx, px, py, r, topTxt, botTxt, fsScale, fitF) {
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
   var sc = fsScale || 1;
-  var fit = fitF || 1.8;
-  var fsT = Math.max(9, r * 0.56 * sc);
+  var fit = fitF || 2.1;
+  var fsT = Math.max(10, r * 0.66 * sc);
   ctx.font = '700 ' + fsT + 'px "Segoe UI",system-ui,sans-serif';
-  while (fsT > 7.5 && ctx.measureText(topTxt).width > r * fit) {
+  while (fsT > 8 && ctx.measureText(topTxt).width > r * fit) {
     fsT -= 0.4;
     ctx.font = '700 ' + fsT + 'px "Segoe UI",system-ui,sans-serif';
   }
   ctx.lineWidth = Math.max(2, fsT * 0.24); ctx.strokeStyle = 'rgba(0,0,0,.55)';
-  var ty = botTxt ? py - r * 0.29 : py;
+  var ty = botTxt ? py - r * 0.30 : py;
   ctx.strokeText(topTxt, px, ty);
   ctx.fillStyle = '#ffffff'; ctx.fillText(topTxt, px, ty);
   if (!botTxt) return;
-  var fsB = Math.max(7.5, r * 0.44 * sc);
+  var fsB = Math.max(8.5, r * 0.52 * sc);
   ctx.font = '600 ' + fsB + 'px "Segoe UI",system-ui,sans-serif';
-  while (fsB > 6.5 && ctx.measureText(botTxt).width > r * fit) {
+  while (fsB > 7.5 && ctx.measureText(botTxt).width > r * fit) {
     fsB -= 0.4;
     ctx.font = '600 ' + fsB + 'px "Segoe UI",system-ui,sans-serif';
   }
   ctx.lineWidth = Math.max(1.8, fsB * 0.24); ctx.strokeStyle = 'rgba(0,0,0,.55)';
-  ctx.strokeText(botTxt, px, py + r * 0.32);
-  ctx.fillStyle = '#ffffff'; ctx.fillText(botTxt, px, py + r * 0.32);
+  ctx.strokeText(botTxt, px, py + r * 0.34);
+  ctx.fillStyle = '#ffffff'; ctx.fillText(botTxt, px, py + r * 0.34);
 }
 
 function drawLiveMarks(ctx, marks, pad, gap) {
@@ -22131,9 +22121,43 @@ async function balFallback(gen) {
   if (!out.length) { balFinish(); renderAna(T('anBalNoEngine')); paint(); }
 }
 
+// Official balance window: Rapfi's opening generator only accepts |eval| <= 50.
+// A pair outside that window is not a balanced point even if it was the engine's closest move.
+function balOutOfWindow() {
+  var v = BAL.lastEv;
+  return (typeof v === 'number' && isFinite(v) && Math.abs(v) > 50);
+}
+function balNoFitMsg() {
+  var v = (typeof BAL.lastEv === 'number' && isFinite(BAL.lastEv))
+    ? Math.abs(Math.round(BAL.lastEv)) : '>50';
+  return T('anBalNoFit').replace('{v}', String(v));
+}
+function balFinalizePicks(gen) {
+  if (gen !== G.ana.gen) return;
+  balCommitCur();
+  var picks = BAL.acc.slice(0, BAL.need);
+  balFinish();
+  if (!picks.length || balOutOfWindow()) {
+    renderAna(picks.length ? balNoFitMsg() : T('anBalNoEngine'));
+    paint();
+    return;
+  }
+  balSetMarks(picks);
+  G.ana.kind = 'bal';
+  paint();
+  renderAna(balDoneMsg(picks.length, picks.map(function (m) { return coordName(m.x, m.y); }), null) +
+    T('anBalColor') + T('balKept'));
+}
+
 function balOnEnd(ev, gen) {
   BAL.job = null;
   if (!BAL.on || gen !== G.ana.gen) return;
+  // Node-capped official balance search finished by itself: finalize with the window check.
+  if (ev && !ev.error && !ev.superseded && !ev.stopped &&
+      ev.candidates && ev.candidates.length) {
+    balFinalizePicks(gen);
+    return;
+  }
   // Superseded by a move / the AI, or the engine dropped the search: retry, then report.
   if (++BAL.fails <= 2) {
     setTimeout(function () { if (BAL.on && gen === G.ana.gen && !BAL.job) balLiveStart(gen); }, 400);
@@ -22175,24 +22199,10 @@ async function balOpenStart(gen) {
 
 function balToggle() {
   if (BAL.on) {
-    var picks;
-    G.ana.gen++;                       // drop whatever tick is in flight
+    var stopGen = ++G.ana.gen;          // drop whatever tick is in flight
     BAL.on = false;
     balLiveStop();                     // STOP to the engine; late INFO blocks are already dead by gen
-    balCommitCur();
-    picks = BAL.acc.slice(0, BAL.need);
-    balFinish();
-    if (!picks.length) {
-      renderAna(T('anBalNoEngine'));
-      paint();
-      return;
-    }
-    
-    balSetMarks(picks);
-    G.ana.kind = 'bal';                // static marks stay alive across ordinary moves
-    paint();
-    renderAna(balDoneMsg(picks.length, picks.map(function (m) { return coordName(m.x, m.y); }), null) +
-      T('anBalColor') + T('balKept'));
+    balFinalizePicks(stopGen);
     return;
   }
   if (!anaGuard(0)) return;

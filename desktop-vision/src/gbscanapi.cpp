@@ -80,6 +80,8 @@ std::string ScanDirect(const std::string& body) {
     std::vector<int> region;
     std::vector<ExcludeRect> exclude;
     LockedGeo locked;                 
+    SyncRecogParams syncP;            // ★ 2026-10-18：连线同步算法识别参数
+    const SyncRecogParams* useSync = nullptr;
     if (!body.empty()) {
         if (jsonParse(body, reqJson)) {
             const Json* h = reqJson.find("hint");
@@ -113,6 +115,23 @@ std::string ScanDirect(const std::string& body) {
                                  locked.xLines.size() >= 3 && locked.yLines.size() >= 3;
                 }
             }
+
+            // ★ 2026-10-18：algo=sync 时启用同步算法识别，并读取其 6 项参数。
+            //   ★ 参数归一化照 readboard 的 RecognitionThresholds.GetEffective：
+            //   `NormalizePositive(v, fallback)` —— 非正值一律回落到默认值，绝不把 0 当阈值用
+            //   （0 会让"占比 ≥ 0"恒真 ⇒ 整盘全黑/全白，正是错误来源）。
+            if (reqJson.strOr("algo", "") == "sync") {
+                auto norm = [](int v, int fb) { return v > 0 ? v : fb; };
+                const Json* rc = reqJson.find("recog");
+                if (rc && rc->type == Json::OBJ) {
+                    syncP.grayOffset   = norm((int)rc->numOr("gray_offset",   50), 50);
+                    syncP.blackOffset  = norm((int)rc->numOr("black_offset",  96), 96);
+                    syncP.whiteOffset  = norm((int)rc->numOr("white_offset",  96), 96);
+                    syncP.blackPercent = norm((int)rc->numOr("black_percent", 33), 33);
+                    syncP.whitePercent = norm((int)rc->numOr("white_percent", 33), 33);
+                }
+                useSync = &syncP;
+            }
         }
     }
     if (!hintGiven && lastHintValid) hint = lastHint;
@@ -121,7 +140,7 @@ std::string ScanDirect(const std::string& body) {
     try {
         res = scanOnce(nullptr, size, hint, exclude, probe,
                        region.empty() ? nullptr : &region,
-                       locked.has ? &locked : nullptr);
+                       locked.has ? &locked : nullptr, useSync);
     } catch (const std::exception& e) {
         Json j = Json::makeObj();
         j.set("ok", Json::makeBool(false));
@@ -133,6 +152,9 @@ std::string ScanDirect(const std::string& body) {
         j.set("err", Json::makeStr("unknown error"));
         return j.dump();
     }
+
+    // ★ 诊断：明确回答“这次请求用的是哪套读子”（sync=同步算法 / adaptive=自制）
+    if (res.ok) res.diag.set("algo", Json::makeStr(useSync ? "sync" : "adaptive"));
 
     if (res.found && !res.boardRect.obj.empty()) {
         const Json* x = res.boardRect.find("x");

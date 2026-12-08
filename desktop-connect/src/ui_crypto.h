@@ -1,5 +1,13 @@
-/* Meter Gomoku Trainer - runtime UI-file decryption (in-memory only; cipher is base64 + rotated XOR, key supplied at build time). */
-
+/* Meter Gomoku Trainer - runtime UI decryption (in-memory only). Cipher: rotated XOR, key injected at build time.
+ *
+ * ★★ 2026-10-19 容器升级（用户：「优化 enc，因为有的电脑会 360 误杀，导致软件打不开」）：
+ *   旧格式 = 每个 UI 一个 `<name>.enc` 文本（明文头 SEED2/SHIFT/B64 + 一行超大 base64）。
+ *   `.enc` 正是勒索软件最常用的后缀，单行巨型 base64 又是后门/webshell 的经典特征 ——
+ *   360 一类杀软会把它当「被加密的文档」处理，有的机器直接清掉 calc 目录 ⇒ 宿主 404 ⇒
+ *   窗口白屏打不开。现在改为单一二进制 `ui.pak`（魔数 MGPK，见 tools/uipak.js），
+ *   加密算法一个字没改，只是不再 base64、不再用 .enc 扩展名。
+ *   读取优先级：ui.pak → <name>.enc（老包兼容）→ 明文（开发态）。
+ */
 
 #pragma once
 #include <string>
@@ -39,10 +47,8 @@ static bool gbCalcBase64Decode(const std::string& in, std::vector<uint8_t>& out)
   return true;
 }
 
-static bool gbCalcDecrypt(const std::string& b64, uint32_t seed2, int shift, std::vector<uint8_t>& out) {
-  std::vector<uint8_t> buf;
-  if (!gbCalcBase64Decode(b64, buf)) return false;
-
+// 核心：原地解密（字符位移逆变换 + 双层异或）。加/解密同一算子，异或自逆。
+static bool gbCalcDecryptBuf(std::vector<uint8_t>& buf, uint32_t seed2, int shift) {
   const char* K = GB_CALC_UI_KEY;
   uint32_t klen = (uint32_t)strlen(K);
   if (klen != 32) return false;                 
@@ -71,11 +77,18 @@ static bool gbCalcDecrypt(const std::string& b64, uint32_t seed2, int shift, std
     }
     buf[i] = (uint8_t)((buf[i] ^ (uint8_t)K[i % klen] ^ mix) & 0xff);
   }
+  return true;
+}
 
+static bool gbCalcDecrypt(const std::string& b64, uint32_t seed2, int shift, std::vector<uint8_t>& out) {
+  std::vector<uint8_t> buf;
+  if (!gbCalcBase64Decode(b64, buf)) return false;
+  if (!gbCalcDecryptBuf(buf, seed2, shift)) return false;
   out = std::move(buf);
   return true;
 }
 
+// ---- 老格式（*.enc 文本）----
 static bool gbCalcReadEncFile(const std::wstring& wpath, std::vector<uint8_t>& out) {
   std::ifstream f(wpath, std::ios::binary);
   if (!f) return false;
@@ -92,4 +105,54 @@ static bool gbCalcReadEncFile(const std::wstring& wpath, std::vector<uint8_t>& o
   }
   if (b64.empty()) return false;
   return gbCalcDecrypt(b64, seed2, shift, out);
+}
+
+// ---- 新格式：单一 ui.pak（二进制容器，格式见 tools/uipak.js）----
+static uint16_t gbCalcRdU16(const uint8_t* p) {
+  return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+static uint32_t gbCalcRdU32(const uint8_t* p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint32_t gbCalcFnv1a(const uint8_t* p, size_t n) {
+  uint32_t h = 0x811c9dc5u;
+  for (size_t i = 0; i < n; ++i) {
+    h ^= p[i];
+    h = (uint32_t)((uint64_t)h * 0x01000193u) & 0xffffffffu;
+  }
+  return h;
+}
+
+// 从 ui.pak 取一个文件并解密；文件不存在 / 名字不在包里 / 校验失败 都返回 false。
+static bool gbCalcReadUiPak(const std::wstring& wpath, const std::string& name, std::vector<uint8_t>& out) {
+  std::ifstream f(wpath, std::ios::binary);
+  if (!f) return false;
+  std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  if (all.size() < 8) return false;
+  const uint8_t* b = (const uint8_t*)all.data();
+  if (memcmp(b, "MGPK", 4) != 0) return false;
+  const uint16_t ver = gbCalcRdU16(b + 4);
+  const uint16_t cnt = gbCalcRdU16(b + 6);
+  if (ver != 2 || cnt == 0 || cnt > 64) return false;
+  const size_t need = 8 + (size_t)cnt * 40;
+  if (all.size() < need) return false;
+  for (uint16_t i = 0; i < cnt; ++i) {
+    const uint8_t* e = b + 8 + (size_t)i * 40;
+    char nm[17] = { 0 };
+    memcpy(nm, e, 16);
+    if (name != nm) continue;
+    const uint32_t off = gbCalcRdU32(e + 16);
+    const uint32_t len = gbCalcRdU32(e + 20);
+    const uint32_t seed2 = gbCalcRdU32(e + 24);
+    const uint32_t sum = gbCalcRdU32(e + 28);
+    const int shift = (int)e[32];
+    if (len == 0 || len > 8u * 1024 * 1024) return false;
+    if ((uint64_t)off + len > (uint64_t)all.size()) return false;
+    std::vector<uint8_t> buf(b + off, b + off + len);
+    if (gbCalcFnv1a(buf.data(), buf.size()) != sum) return false;   // 被截断/被改：宁可 404 也不喂坏数据
+    if (!gbCalcDecryptBuf(buf, seed2, shift)) return false;
+    out = std::move(buf);
+    return true;
+  }
+  return false;
 }

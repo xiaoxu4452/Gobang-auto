@@ -201,6 +201,8 @@ int main(int argc, char** argv) {
     bool probeImage = false;
     bool nosnap = false;      
     bool cpuidDump = false;   
+    std::string algoSync;     
+    std::string recogCsv;     
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--scan") role = "scan";
@@ -211,6 +213,9 @@ int main(int argc, char** argv) {
         else if (a == "--cpuid") cpuidDump = true;
         else if (a == "--scan-image" && i + 1 < argc) scanImage = argv[++i];
         else if (a == "--recognize-image" && i + 1 < argc) recognizeImage = argv[++i];
+        // ★ 2026-10-19：离线/兜底 CLI 也要能走同步读子（识图按 5 项阈值识别）。
+        else if (a == "--algo" && i + 1 < argc) algoSync = argv[++i];
+        else if (a == "--recog" && i + 1 < argc) recogCsv = argv[++i];
         else if (a == "--help" || a == "-h") {
             printf("GomokuVision —— 五子棋棋盘识别服务（识图服务壳 + 识别模型库 DLL）\n");
             printf("  通道：**命名管道 + 共享内存**（默认；本进程一个 TCP 端口都不开）\n");
@@ -222,6 +227,7 @@ int main(int argc, char** argv) {
             printf("  --recognize-image 文件  离线跑一次 /recognize 并打印 JSON（开发期对拍用）\n");
             printf("  --scan-image 文件       离线跑一次 /scan-image 并打印 JSON（可配 --probe）\n");
             printf("  --nosnap                跳过自动吸附棋盘的重试（HTTP 请求体 nosnap:true 同效）\n");
+            printf("  --algo sync --recog 5项  识别走同步读子（灰度偏差,黑偏差,白偏差,黑占比,白占比）\n");
             printf("  --cpuid                 打印 CPU 指令集能力 JSON 后退出（avx2 / avx512vnni）\n");
             return 0;
         }
@@ -288,7 +294,21 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "[vision] cannot read image: %s\n", recognizeImage.c_str());
                 return 2;
             }
-            std::string body = "{\"image\":\"" + base64Encode(raw) + "\",\"size\":15}";
+            std::string body = "{\"image\":\"" + base64Encode(raw) + "\",\"size\":15";
+            if (nosnap) body += ",\"nosnap\":true";
+            if (algoSync == "sync") {
+                // ★ 2026-10-19：与宿主/管道同一口径 —— 5 项阈值（顺序：灰度,黑偏差,白偏差,黑占比,白占比）
+                int g = 50, bo = 96, wo = 96, bp = 33, wp = 33;
+                if (!recogCsv.empty())
+                    sscanf(recogCsv.c_str(), "%d,%d,%d,%d,%d", &g, &bo, &wo, &bp, &wp);
+                char rb[192];
+                snprintf(rb, sizeof(rb),
+                         ",\"algo\":\"sync\",\"recog\":{\"gray_offset\":%d,\"black_offset\":%d,"
+                         "\"white_offset\":%d,\"black_percent\":%d,\"white_percent\":%d}",
+                         g, bo, wo, bp, wp);
+                body += rb;
+            }
+            body += "}";
             std::string resp;
             if (!ModelRecognizeJson(body, resp)) {
                 fprintf(stderr, "[vision] model recognize failed\n");

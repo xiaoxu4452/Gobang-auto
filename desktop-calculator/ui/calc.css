@@ -725,6 +725,10 @@ button.sq2{flex:0 0 auto; padding:.22rem .52rem; font-size:.82rem; border-radius
 body.vis #visPane:not([hidden]){
   display:flex; flex-direction:column; gap:.55rem;
   flex:0 0 clamp(22rem, 36vw, 37rem); min-width:20rem; min-height:0;   
+  /* ★★ 2026-10-19（用户：「识图这个界面上也添加一个识别参数……5 个调整参数」）：
+     展开参数面板时照片框只让出 0.8，窗口偏低时整列会放不下 —— 让识图列自己纵向滚动，
+     而不是把「通用」那一行挤出可视区（#visCrop / #visMark 都是 fixed，不受影响）。 */
+  overflow-y:auto; overflow-x:hidden;
 }
 body.vis :is(#hdr,#dockL,#dockR,#openBar,#swapPop,#boardFoot,#rvBar){display:none !important}
 .vis-empty{flex:1 1 auto; display:flex; flex-direction:column; align-items:center;
@@ -755,6 +759,42 @@ body.vis :is(#hdr,#dockL,#dockR,#openBar,#swapPop,#boardFoot,#rvBar){display:non
 
 .vis-acts .btn{padding:.42rem .55rem; font-size:.9rem; white-space:nowrap}
 [data-lang="en"] .vis-acts .btn{font-size:.78rem}
+.vis-acts .btn[hidden]{display:none !important}
+
+/* ★★ 2026-10-19（用户：「识图这个界面上也添加一个识别参数……点击识别参数，上面的照片框变矮一点
+   （原来的 0.8），然后这个识别框下面那一行功能键暂时消失掉，进而是 5 个调整参数（没有时间这个
+   选项）调整以及滑动条的展示」）：
+   识图「识别参数」编辑区 —— 5 项阈值单列，每项一个小虚线框：框内上行 = 参数名称 + 数字框、
+   下行 = 细滑动条；底部一行「通用」（载入自制识别引擎的默认阈值）。
+   · 进入参数模式时 `.vis-acts` 里**除「识别参数」本身**以外的键收起（保留开关本身作退出入口）；
+   · 照片框高度由 calc.js 的 visLayout() 乘 0.8（见 visRc.on）。 */
+.vis-rcbox{display:flex; flex-direction:column; gap:.3rem; flex:0 0 auto}
+.vis-rcbox[hidden]{display:none !important}
+.vis-rcitem{display:flex; flex-direction:column; gap:.1rem; min-width:0;
+  border:1px dashed var(--accent); border-radius:.4rem; padding:.14rem .3rem}
+.vis-rcnameline{display:flex; align-items:center; justify-content:space-between; gap:.5rem; min-width:0}
+.vis-rclab{font-size:.79rem; color:var(--ink); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.vis-rcinp{flex:0 0 3.4rem; width:3.4rem; padding:.1rem .2rem; border-radius:6px;
+  border:1px solid var(--border); background:var(--chip); color:var(--ink);
+  font-size:.78rem; text-align:center}
+.vis-rcinp:focus{outline:none; border-color:var(--accent)}
+/* 细滑动条：轨道 4px、方形小手柄（与连线窗同一口径；4px 在各缩放档都是整数设备像素） */
+.vis-rcsld{-webkit-appearance:none; appearance:none; width:100%; height:14px;
+  background:transparent; margin:0; padding:0; cursor:pointer; display:block}
+.vis-rcsld::-webkit-slider-runnable-track{height:4px; border-radius:2px;
+  background:linear-gradient(90deg, var(--sub), var(--accent)); border:none}
+.vis-rcsld::-webkit-slider-thumb{-webkit-appearance:none; appearance:none;
+  width:10px; height:10px; margin-top:-3px; border-radius:2px;
+  background:var(--ink); border:1px solid var(--border);
+  box-shadow:0 1px 2px rgba(0,0,0,.3)}
+.vis-rcsld:focus{outline:none}
+.vis-rcsld:focus::-webkit-slider-thumb{background:var(--accent)}
+.vis-rcsld::-moz-range-track{height:4px; border-radius:2px; background:var(--sub); border:none}
+.vis-rcsld::-moz-range-thumb{width:9px; height:9px; border-radius:2px;
+  background:var(--ink); border:1px solid var(--border)}
+.vis-rcbtns{display:flex; align-items:center; gap:.4rem; margin-top:.12rem}
+.vis-rcbtns .btn{padding:.18rem .62rem; font-size:.78rem; background:var(--chip)}
+.vis-rcbtns .vis-rcbtns-r{margin-left:auto; display:inline-flex; align-items:center; gap:.4rem}
 
 .vis-codebar{display:flex; align-items:stretch; gap:.45rem; flex:0 0 auto}
 .vis-codebar .vcl{align-self:center; white-space:nowrap}
@@ -769,7 +809,7 @@ body.vis :is(#hdr,#dockL,#dockR,#openBar,#swapPop,#boardFoot,#rvBar){display:non
 
 [data-lang="en"] .vis-big{font-size:.95rem}
 [data-lang="en"] #btn_vis_rec,
-[data-lang="en"] #btn_vis_save,
+[data-lang="en"] #btn_vis_rc,
 [data-lang="en"] #btn_vis_load{white-space:nowrap}
 
 [data-lang="en"] .vis-imgbar .btn{padding-left:.55rem; padding-right:.55rem}

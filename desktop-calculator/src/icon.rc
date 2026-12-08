@@ -2,4 +2,8 @@
 
 1 ICON "Calculator.ico"
 
+/* ★ 2026-10-19 防查杀（用户：「为整个软件做一些防查杀设计」）：把应用程序清单编进 exe。
+   RT_MANIFEST = 24，CREATEPROCESS_MANIFEST_RESOURCE_ID = 1。 */
+1 24 "app.manifest"
+
 #include "appver.rc"

@@ -330,6 +330,66 @@ bool captureScreen(cv::Mat& rgb, int& ox, int& oy) {
     return false;
 }
 
+// ★ 2026-10-18（用户：「识别速度再快一点，当前稍慢」＋「每拍读子更快」）：
+//   连线稳态每拍只关心「已框定区域」这一小块像素，但旧路径每拍都 BitBlt 整个虚拟屏
+//   （1920×1080 的 32 位抓取 + 全屏 BGRA→RGB 转换）再裁到 region —— 每拍固定多花十几毫秒。
+//   这里按 region 直接抓那一块（400×400 时抓取/转换量约全屏的 1/13）。
+//   只走 CPU(GDI) 抓屏：DXGI 分支本就有整帧复用，走它反而更慢；越界或抓取失败一律返回
+//   false，由上层原样回退到整屏抓取，行为不变。
+bool captureScreenRect(cv::Mat& rgb, int& ox, int& oy, int x, int y, int w, int h) {
+    setDpiAware();
+    if (w <= 0 || h <= 0) return false;
+
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) return false;
+    if (x < vx || y < vy || x + w > vx + vw || y + h > vy + vh) return false;
+
+    const bool perf = getenv("GB_VISION_PERF") != nullptr;
+    const long long t0 = perf ? nowMs() : 0;
+
+    HDC screen = GetDC(NULL);
+    if (!screen) return false;
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateCompatibleBitmap(screen, w, h);
+    if (!mem || !bmp) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        ReleaseDC(NULL, screen);
+        return false;
+    }
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BOOL ok = BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
+
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;          
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    cv::Mat bgra(h, w, CV_8UC4);
+    int got = 0;
+    if (ok) got = GetDIBits(mem, bmp, 0, (UINT)h, bgra.data, &bi, DIB_RGB_COLORS);
+
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(NULL, screen);
+    if (!ok || got == 0) return false;
+
+    cv::cvtColor(bgra, rgb, cv::COLOR_BGRA2RGB);
+    ox = x; oy = y;
+    screenOx = x; screenOy = y;
+    if (perf) fprintf(stderr, "[perf] capture mode=gdi-rect %dx%d ms=%lld\n",
+                      w, h, nowMs() - t0);
+    return true;
+}
+
 namespace {
 
 struct Cluster { double mean; double len; double lo; double hi; };
@@ -1089,6 +1149,26 @@ struct StabGeo {
     }
 };
 
+// ★ 2026-10-18：指纹缓存提到文件作用域 —— 全新定位成功后要**主动播种**，
+//   否则 stab 复用分支第一次询问时 prevFp 还是空的，必然判「窗口变了」⇒ 多跑一次全屏定位，
+//   两级融合要多等一帧才切到同步读子（真机上就是多一次 ~200ms 的全搜）。
+static cv::Mat g_boardFp;
+
+static void boardFpStore(const cv::Mat& rgb, const std::vector<double>& xL,
+                         const std::vector<double>& yL, double spacing) {
+    if (xL.size() < 2 || yL.size() < 2 || spacing <= 0 || rgb.empty()) return;
+    int x0 = std::max(0, (int)std::floor(xL.front() - spacing * 0.6));
+    int y0 = std::max(0, (int)std::floor(yL.front() - spacing * 0.6));
+    int x1 = std::min(rgb.cols - 1, (int)std::ceil(xL.back() + spacing * 0.6));
+    int y1 = std::min(rgb.rows - 1, (int)std::ceil(yL.back() + spacing * 0.6));
+    if (x1 <= x0 || y1 <= y0) return;
+    cv::Mat gw, sm;
+    cv::cvtColor(rgb(cv::Rect(x0, y0, x1 - x0, y1 - y0)), gw, cv::COLOR_RGB2GRAY);
+    cv::resize(gw, sm, cv::Size(32, 32), 0, 0, cv::INTER_AREA);
+    sm.convertTo(sm, CV_32F);
+    g_boardFp = sm.clone();
+}
+
 static bool boardWindowChanged(const cv::Mat& rgb, const std::vector<double>& xL,
                                const std::vector<double>& yL, double spacing) {
     if (xL.size() < 2 || yL.size() < 2 || spacing <= 0) return true;
@@ -1102,24 +1182,24 @@ static bool boardWindowChanged(const cv::Mat& rgb, const std::vector<double>& xL
     cv::cvtColor(rgb(cv::Rect(x0, y0, x1 - x0, y1 - y0)), gw, cv::COLOR_RGB2GRAY);
     cv::resize(gw, sm, cv::Size(32, 32), 0, 0, cv::INTER_AREA);
     sm.convertTo(sm, CV_32F);
-    static cv::Mat prevFp;              
     double d = 1e9;
-    if (!prevFp.empty() && prevFp.size() == sm.size()) {
+    if (!g_boardFp.empty() && g_boardFp.size() == sm.size()) {
         double s = 0;
         const float* a = sm.ptr<float>(0);
-        const float* b = prevFp.ptr<float>(0);
+        const float* b = g_boardFp.ptr<float>(0);
         int cnt = sm.rows * sm.cols;
         for (int i = 0; i < cnt; ++i) s += std::fabs((double)a[i] - (double)b[i]);
         d = s / (double)cnt;
     }
-    prevFp = sm.clone();
+    g_boardFp = sm.clone();
     
     return d > 2.2;
 }
 
 ScanResult scanSub(const cv::Mat& rgbIn, int size, const ScanHint& hint,
                    const std::vector<ExcludeRect>& exclude, bool probe,
-                   double offX, double offY, const LockedGeo* locked);
+                   double offX, double offY, const LockedGeo* locked,
+                   const SyncRecogParams* sync, bool forceSync);
 
 ScanResult notFound(double offX, double offY, int multi, const std::string& reason) {
     ScanResult r;
@@ -1132,13 +1212,69 @@ ScanResult notFound(double offX, double offY, int multi, const std::string& reas
     return r;
 }
 
+// ★★ 2026-10-19：读子结果「像不像一盘棋」的粗判据（只用于识图单帧的兜底决策）。
+//   broken = 明显坏了：全空 / 只有一色 / 子数超过棋盘 60% / 黑白差 > 6 / suspect。
+//   sane   = 至少有子、没超限、不 suspect（不强求黑白平衡 —— VC 题面可以只有一色）。
+static bool boardLooksBroken(int b, int w, int n, bool suspect) {
+    if (suspect) return true;
+    if (b + w == 0) return true;
+    if (b == 0 || w == 0) return true;
+    if (b + w > (int)(n * n * 3 / 5)) return true;
+    if (std::abs(b - w) > 6) return true;
+    return false;
+}
+static bool boardLooksSane(int b, int w, int n, bool suspect) {
+    if (suspect) return false;
+    if (b + w == 0) return false;
+    if (b + w > (int)(n * n * 3 / 5)) return false;
+    return true;
+}
+static void countBoard(const cv::Mat& board, int& b, int& w) {
+    b = 0; w = 0;
+    for (int r = 0; r < board.rows; ++r)
+        for (int c = 0; c < board.cols; ++c) {
+            const int8_t v = board.at<int8_t>(r, c);
+            if (v == (int8_t)BLACK) ++b;
+            else if (v == (int8_t)WHITE) ++w;
+        }
+}
+
+// ★ 2026-10-19：整行/整列 15 格**同色**（且非空）在五子棋里不可能（连五就终局了）——
+//   出现就说明这条边线落在棋盘**外面**（截图的 UI 留白 / 桌面背景被当成第 15 条线），
+//   也就是「网格整体错位一格」。返回需要平移的方向（单位 = 一格）。
+static bool uniformEdgeShift(const cv::Mat& b, int& dx, int& dy) {
+    const int n = b.rows;
+    if (n < 5) return false;
+    auto rowSame = [&](int r) {
+        const int8_t v0 = b.at<int8_t>(r, 0);
+        if (v0 == (int8_t)EMPTY) return false;
+        for (int c = 1; c < n; ++c) if (b.at<int8_t>(r, c) != v0) return false;
+        return true;
+    };
+    auto colSame = [&](int c) {
+        const int8_t v0 = b.at<int8_t>(0, c);
+        if (v0 == (int8_t)EMPTY) return false;
+        for (int r = 1; r < n; ++r) if (b.at<int8_t>(r, c) != v0) return false;
+        return true;
+    };
+    dx = 0; dy = 0;
+    if (rowSame(n - 1)) { dy = -1; return true; }
+    if (rowSame(0)) { dy = 1; return true; }
+    if (colSame(n - 1)) { dx = -1; return true; }
+    if (colSame(0)) { dx = 1; return true; }
+    return false;
+}
+
+
 ScanResult finishWithGeometry(const cv::Mat& masked, int size,
                               const std::vector<double>& xL,
                               const std::vector<double>& yL,
                               double spacing, int multi,
                               double offX, double offY,
                               long long* readMsOut = nullptr,
-                              bool livenessGate = false) {
+                              bool livenessGate = false,
+                              const SyncRecogParams* sync = nullptr,
+                              bool forceSync = false) {
     const bool perf = getenv("GB_VISION_PERF") != nullptr;
     const long long _t3 = perf ? (long long)(cv::getTickCount() * 1000 / cv::getTickFrequency()) : 0;
 
@@ -1180,7 +1316,83 @@ ScanResult finishWithGeometry(const cv::Mat& masked, int size,
 
     cv::Mat board, conf;
     Json diag;
+
+    // ★ 2026-10-19：识图单帧额外量一次「网格活得怎么样」（几何是否真的对上了线）。
+    //   旋转/透视/被 UI 遮挡的图，轴线采样会明显偏低 —— 这是把「几何对了但线没对上」
+    //   和「几何压根不对」区分开的唯一廉价信号。
+    //   注意：读子函数会**重建** diag，所以要先把值存局部变量，最后再写回 diag。
+    double liveForce = -1.0;
+    if (forceSync && !livenessGate) {
+        Geometry chk;
+        chk.x_lines = g.x_lines;
+        chk.y_lines = g.y_lines;
+        liveForce = gridLiveness(crop, chk);
+    }
+
+    // ★★ 2026-10-18 两级融合（用户口径：「初始先用我们的代码定位棋盘位置、自动选棋盘、识别棋盘，
+    //   这个做好之后，自动转换到人家的棋子识别层」）：
+    //
+    //   ① 第一级 = **我们**：全新定位（livenessGate=false，即本帧刚跑完 findBoardRects +
+    //      refineGrid）时读子仍走自制的 readStonesAdaptive —— 首次拿到的棋盘必须是自家标定过的，
+    //      不把两套判别器混在同一帧里。
+    //   ② 第二级 = **对方的**：几何来自宿主锁定（上一帧锁定）或 stab 复用（livenessGate=true）⇒
+    //      棋盘已经被我们定位并稳定住，这时自动切到 readStonesSync（逐格判定 + 变化识别）。
+    //      交接点是 scanSub 里 `stab.Adopt(...)`：全新定位成功那一帧写入 stab，下一帧就进复用分支。
+    //  ③ 兜底：同步层若把整盘判成同一色（swamped，即 suspect）视为不可信 —— 这一帧退回自制读子，
+    //      不让一次坏读数把整盘喂给引擎。
+    // ★ 2026-10-19：forceSync（识图单帧）同样走 sync —— 单帧没有「上一帧锁定几何」可等，若不放行
+    //   就永远只用自制读子，那 5 项识别阈值对识图就是死参数。
+    const bool useSync = (sync != nullptr) && (livenessGate || forceSync);
+    // ★★ 2026-10-24（用户：「连线的识别参数调整失效了」）：
+    //   参考实现（lizzieyzy-next-readboard）里阈值就是**唯一判据**，没有任何兜底链；
+    //   我们之前加的「松阈值重判 / 判成同色退回自制读子 / 整盘读空退回自制读子 / 局部对比接管」
+    //   会把这些改动**静默改回去** —— 拖动滑条的结果与默认值一模一样，等于参数失效。
+    //   所以：5 项阈值只要有一项被用户改离默认值，就走**严格口径**（sync 的判定即最终结果）；
+    //   全部保持默认时才启用兜底链（默认值下这些兜底仍能救「换主题读不出来」的场景）。
+    auto recogIsDefault = [](const SyncRecogParams& p) {
+        return p.grayOffset == 50 && p.blackOffset == 96 && p.whiteOffset == 96 &&
+               p.blackPercent == 33 && p.whitePercent == 33;
+    };
+    const bool recogStrict = sync != nullptr && !recogIsDefault(*sync);
+    if (useSync) {
+        // ★ 2026-10-19：forceSync（识图单帧）允许「整盘读空 → 松阈值重判」，见 gbsync.cpp。
+        //   用户改过阈值时禁用（否则严格阈值读空会被自动放宽，参数看起来又失效了）。
+        readStonesSync(crop, g, *sync, board, diag, /*allowRelax*/forceSync && !recogStrict);
+        if (recogStrict) diag.set("recog_strict", Json::makeBool(true));
+        bool swamped = (diag.find("suspect") && diag.find("suspect")->b);
+        auto countStones = [](const cv::Mat& b) {
+            int c = 0;
+            for (int r = 0; r < b.rows; ++r)
+                for (int k = 0; k < b.cols; ++k)
+                    if (b.at<int8_t>(r, k) != (int8_t)EMPTY) ++c;
+            return c;
+        };
+        const int cntSync = countStones(board);
+        // ★★ 2026-10-19（用户：「只识别了棋盘，常常不会自动识别棋子」）：
+        //   识图单帧读到「0 颗子」时，再让**自制读子**读一遍，谁读出的子多用谁。
+        //   松阈值重判（gbsync 里）解决「棋子比格子小」这一类；自制读子解决「阈值怎么调都
+        //   读不出来」的另一类。两条都只在 forceSync（识图单帧）触发，连线稳态不受影响。
+        const bool emptyFrame = (cntSync == 0);
+        if (!recogStrict && (swamped || (emptyFrame && forceSync))) {
+            cv::Mat boardA, confA;
+            Json diagA;
+            readStonesAdaptive(crop, g, boardA, confA, diagA);
+            const int cntA = countStones(boardA);
+            if (swamped || cntA > cntSync) {
+                board = boardA;
+                diag = diagA;
+                diag.set("sync_fallback", Json::makeStr(swamped ? "swamped" : "empty"));
+                if (cntA > cntSync) diag.set("reader", Json::makeStr("self"));
+            } else {
+                diag.set("sync_fallback_tried", Json::makeBool(true));
+                diag.set("reader", Json::makeStr("sync"));
+            }
+        } else {
+            diag.set("reader", Json::makeStr("sync"));
+        }
+    } else {
     readStonesAdaptive(crop, g, board, conf, diag);
+    if (sync) diag.set("reader", Json::makeStr("self"));   // 第一级：自家定位+读子
 
     {
         bool sus0 = (diag.find("suspect") && diag.find("suspect")->b);
@@ -1204,6 +1416,70 @@ ScanResult finishWithGeometry(const cv::Mat& masked, int size,
                     crop = crop2; cox = cx2; coy = cy2;
                     g = g2; board = board2; conf = conf2; diag = diag2;
                     diag.set("wide_crop_retry", Json::makeBool(true));
+                }
+            }
+        }
+    }
+    }
+
+    // ★★ 2026-10-19（用户：「识图不太智能，明明能识别却没识别出来，优化图片适应性」）：
+    //   第三层兜底 —— **局部对比读子**（readStonesLocal）。
+    //   走到这里的结果如果「明显不像一盘棋」（全空 / 只有一色 / 子数超 60% / 黑白差 > 6 /
+    //   suspect），就再让局部对比读一遍；只有它读得像样时才接管。
+    //   典型能救回来的场景：
+    //     · 深色主题盘：黑子只比底色暗一点，绝对阈值（≤96）判不出来 ⇒ 整盘只剩白子；
+    //     · 浅色木盘：空格底色本身就 ≥159，白子判定把**空盘**读成满盘白（W=200+）；
+    //     · 截图缩放/坐标边距导致黑白子占比都偏低。
+    //   只在识图单帧（forceSync）启用，连线稳态不受影响（每帧多跑一次采样不划算）。
+    //   ★ 2026-10-24：用户改过阈值时禁用（同 recogStrict 口径，参数即结论）。
+    if (forceSync && !recogStrict) {
+        int b0 = 0, w0 = 0;
+        countBoard(board, b0, w0);
+        const bool sus0b = (diag.find("suspect") && diag.find("suspect")->b);
+        if (boardLooksBroken(b0, w0, size, sus0b)) {
+            cv::Mat boardL;
+            Json diagL;
+            readStonesLocal(crop, g, boardL, diagL);
+            int b1 = 0, w1 = 0;
+            countBoard(boardL, b1, w1);
+            const bool sus1 = (diagL.find("suspect") && diagL.find("suspect")->b);
+            if (boardLooksSane(b1, w1, size, sus1) &&
+                !boardLooksSane(b0, w0, size, sus0b)) {
+                board = boardL;
+                diag = diagL;
+                diag.set("local_takeover", Json::makeBool(true));
+                diag.set("prev_black", Json::makeInt(b0));
+                diag.set("prev_white", Json::makeInt(w0));
+            } else {
+                diag.set("local_checked", Json::makeBool(true));
+                diag.set("local_b", Json::makeInt(b1));
+                diag.set("local_w", Json::makeInt(w1));
+            }
+        }
+        if (liveForce >= 0.0 && diag.type == Json::OBJ)
+            diag.set("liveness", Json::makeNum(liveForce));
+
+        // ★★ 2026-10-19：网格错位一格的自愈（见 uniformEdgeShift 注释）。
+        //   截图里棋盘外面有留白/UI 时，第 15 条线经常被定到棋盘外 —— 表现为最外一行/列
+        //   整排同色（实测：一张 900px 的截图上整行 15 颗白子 = 把页面底色当成了棋子）。
+        //   把网格整体平移一格重读，只要平移后不再有「整行同色」就采用。
+        if (sync) {
+            int sdx = 0, sdy = 0;
+            if (uniformEdgeShift(board, sdx, sdy)) {
+                GeoLike g2 = g;
+                for (size_t t = 0; t < g2.x_lines.size(); ++t) g2.x_lines[t] += sdx * g.spacing;
+                for (size_t t = 0; t < g2.y_lines.size(); ++t) g2.y_lines[t] += sdy * g.spacing;
+                cv::Mat b2; Json d2;
+                readStonesSync(crop, g2, *sync, b2, d2, /*allowRelax*/false);
+                int ux = 0, uy = 0;
+                if (!uniformEdgeShift(b2, ux, uy)) {
+                    int nb2 = 0, nw2 = 0;
+                    countBoard(b2, nb2, nw2);
+                    if (nb2 + nw2 > 0) {
+                        board = b2;
+                        diag = d2;
+                        diag.set("grid_shift", Json::makeStr(std::to_string(sdx) + "," + std::to_string(sdy)));
+                    }
                 }
             }
         }
@@ -1250,7 +1526,8 @@ ScanResult finishWithGeometry(const cv::Mat& masked, int size,
 
 ScanResult scanSub(const cv::Mat& rgbIn, int size, const ScanHint& hint,
                    const std::vector<ExcludeRect>& exclude, bool probe,
-                   double offX, double offY, const LockedGeo* locked) {
+                   double offX, double offY, const LockedGeo* locked,
+                   const SyncRecogParams* sync, bool forceSync) {
     
     const bool perf = getenv("GB_VISION_PERF") != nullptr;
     long long tPrepMs = 0, tFindMs = 0, tRefineMs = 0, tReadMs = 0;
@@ -1281,7 +1558,7 @@ ScanResult scanSub(const cv::Mat& rgbIn, int size, const ScanHint& hint,
       long long readMs = 0;
       ScanResult r = finishWithGeometry(masked, size, locked->xLines, locked->yLines,
                                         locked->spacing, 0, offX, offY, &readMs,
-                                        true);
+                                        true, sync, forceSync);
       if (perf)
           fprintf(stderr, "[perf] locked scan size=%d read=%lldms suspect=%d\n",
                   size, readMs, (int)r.suspect);
@@ -1300,11 +1577,14 @@ ScanResult scanSub(const cv::Mat& rgbIn, int size, const ScanHint& hint,
   //   老参数，所以这里按它的口径恢复：几何指纹变了（平均灰度差 > 2.2）⇒ 老老实实全屏重定位。
   //   （一颗棋子只占窗口 ~0.2% 面积，指纹差约 0.3 ≪ 2.2，所以正常落子**不会**触发重扫，
   //    复用的加速仍然保留；只有棋盘真的动了才重扫。）
+  // ★ 2026-10-18 修订：几何复用不再对 sync 关闭 —— sync 现在只替换「棋子判定」，
+  //   棋盘定位仍走自制逻辑，所以这条缓存几何复用对 sync 同样安全且必要（否则每帧都要
+  //   重新找盘，正是「算得快但不准/棋盘不方正」的来源）。
   if (!probe && stab.has && (int)stab.xl.size() == size && (int)stab.yl.size() == size &&
       stab.sp > 0 && !boardWindowChanged(masked, stab.xl, stab.yl, stab.sp)) {
       long long readMs = 0;
       ScanResult r = finishWithGeometry(masked, size, stab.xl, stab.yl, stab.sp,
-                                        0, offX, offY, &readMs, true);
+                                        0, offX, offY, &readMs, true, sync, forceSync);
       if (perf)
           fprintf(stderr, "[perf] scan reuse cached geo read=%lldms suspect=%d (no find/refine)\n",
                   readMs, (int)r.suspect);
@@ -1329,6 +1609,11 @@ ScanResult scanSub(const cv::Mat& rgbIn, int size, const ScanHint& hint,
       s_lastGeoFullRetry = nowMs;        // 窗口外：放行一次全搜并刷新时钟
   }
 
+  // ★★ 2026-10-18 修订（用户：「定位只走自制，禁用 sync 的 Hough 找盘」）：
+  //   连线识别维持混合口径 —— 棋盘定位一律走自制的 findBoardRects + refineGrid（方正、边框稳），
+  //   只有「棋子黑白判定」用同步算法的 syncCellInfo。同步工具的 locateBoardSync（HoughLinesP
+  //   独立求 gapV/gapH）**不再接入连线识别路径**：它会把已方正的网格改成非正方形，并让找盘
+  //   多跑一遍 Hough，正是「棋盘不是方的、识别还慢」的来源。函数本体保留（未接线），便于回退。
   cv::Mat gray;
     cv::cvtColor(masked, gray, cv::COLOR_RGB2GRAY);
     if (perf) {
@@ -1348,22 +1633,83 @@ ScanResult scanSub(const cv::Mat& rgbIn, int size, const ScanHint& hint,
         }
     }
     const long long _t1 = perf ? (long long)(cv::getTickCount() * 1000 / cv::getTickFrequency()) : 0;
-    if (!haveCand && hint.has) haveCand = searchNear(gray, hint, size, cand);
-    if (!haveCand) {
-        std::vector<BoardCand> c = findBoardRects(gray, size, 8, 1);
-        if (!c.empty()) { cand = c[0]; haveCand = true; }
+    // ★★ 2026-10-19（用户：「识图不太智能，明明能识别却没识别出来，优化图片适应性」）：
+    //   找盘 / 定型从「只试第一个候选」升级为**阶梯重试**：
+    //     车道 1：原图灰度，topn=4 逐个 refine（以前只 refine 第 1 个候选，错一个整帧就废）
+    //     车道 2：3×3 高斯（压 JPEG 块效应 / 相机噪点）
+    //     车道 3：CLAHE 均衡（压不均匀光照 / 低对比）
+    //     车道 4：1.5× 放大（细线、棋盘在整张图里很小）
+    //   只有前面车道失败才往下走 —— 正常图仍是原来的耗时。
+    bool haveGeo = false;
+    RefineResult geo;
+    int lane = 0;
+    auto attempt = [&](const cv::Mat& gimg, const cv::Mat& rgbimg, double sc,
+                       int minLines, int topn) -> bool {
+        std::vector<BoardCand> cs = findBoardRects(gimg, size, minLines, topn);
+        for (size_t k = 0; k < cs.size(); ++k) {
+            RefineResult r = refineGrid(rgbimg, cs[k], size);
+            if (!r.ok) continue;
+            cand = cs[k];
+            if (sc != 1.0) {
+                for (size_t t = 0; t < r.xLines.size(); ++t) r.xLines[t] /= sc;
+                for (size_t t = 0; t < r.yLines.size(); ++t) r.yLines[t] /= sc;
+                r.spacing /= sc;
+                cand.x0 /= sc; cand.x1 /= sc; cand.y0 /= sc; cand.y1 /= sc; cand.step /= sc;
+            }
+            geo = r;
+            haveGeo = true;
+            return true;
+        }
+        return false;
+    };
+
+    if (haveCand) {                                   // probe：候选已经有了
+        geo = refineGrid(masked, cand, size);
+        haveGeo = geo.ok;
+        lane = 1;
+    } else if (hint.has && searchNear(gray, hint, size, cand)) {
+        geo = refineGrid(masked, cand, size);
+        haveGeo = geo.ok;
+        lane = 1;
+    }
+    if (!haveGeo) {
+        const int topn = forceSync ? 4 : 1;
+        if (attempt(gray, masked, 1.0, 8, topn)) {
+            lane = 1;
+        } else if (forceSync) {
+            // 以下三条只给识图单帧用：连线稳态没有棋盘（没进游戏/窗口被遮）时每拍都跑
+            // 四套预处理会把 2s 的扫描周期直接吃满，得不偿失。
+            cv::Mat gb, rgbB;
+            cv::GaussianBlur(gray, gb, cv::Size(3, 3), 0);
+            cv::cvtColor(gb, rgbB, cv::COLOR_GRAY2RGB);
+            if (attempt(gb, rgbB, 1.0, 8, topn)) {
+                lane = 2;
+            } else {
+                cv::Mat eq, rgbE;
+                cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(3.0, cv::Size(8, 8));
+                clahe->apply(gray, eq);
+                cv::cvtColor(eq, rgbE, cv::COLOR_GRAY2RGB);
+                if (attempt(eq, rgbE, 1.0, 7, topn)) {
+                    lane = 3;
+                } else {
+                    cv::Mat big, gbig;
+                    cv::resize(masked, big, cv::Size(), 1.5, 1.5, cv::INTER_CUBIC);
+                    cv::cvtColor(big, gbig, cv::COLOR_RGB2GRAY);
+                    if (attempt(gbig, big, 1.5, 8, topn)) lane = 4;
+                }
+            }
+        }
     }
     if (perf) {
         tFindMs = (long long)(cv::getTickCount() * 1000 / cv::getTickFrequency()) - _t1;
     }
-    if (!haveCand) {
+    if (!haveGeo) {
         if (perf) fprintf(stderr, "[perf] scan size=%d found=0 prep=%lldms find=%lldms\n",
                           size, (long long)tPrepMs, (long long)tFindMs);
         return notFound(offX, offY, 0, "no-board");
     }
 
     const long long _t2 = perf ? (long long)(cv::getTickCount() * 1000 / cv::getTickFrequency()) : 0;
-    RefineResult geo = refineGrid(masked, cand, size);
     if (perf) {
         tRefineMs = (long long)(cv::getTickCount() * 1000 / cv::getTickFrequency()) - _t2;
     }
@@ -1377,25 +1723,17 @@ ScanResult scanSub(const cv::Mat& rgbIn, int size, const ScanHint& hint,
             geo.spacing = spTmp;
             if (perf) fprintf(stderr, "[perf] scan stab=adopted-new(board moved or first)\n");
         }
-    }
-    if (!geo.ok) {
-        ScanResult r = notFound(offX, offY, multi, "no-grid");
-        Json c = Json::makeObj();
-        c.set("x0", Json::makeNum(cand.x0));
-        c.set("y0", Json::makeNum(cand.y0));
-        c.set("x1", Json::makeNum(cand.x1));
-        c.set("y1", Json::makeNum(cand.y1));
-        c.set("step", Json::makeNum(cand.step));
-        c.set("score", Json::makeNum(cand.score));
-        c.set("size", Json::makeInt(cand.size));
-        c.set("scale", Json::makeNum(cand.scale));
-        r.diag.set("cand", c);
-        return r;
+        // ★ 两级融合的交接：这一帧是我们自己定位出来的棋盘，立刻把窗口指纹播种进去，
+        //   下一帧 stab 复用分支就能直接命中 ⇒ 从第二帧起自动切到同步读子。
+        boardFpStore(masked, geo.xLines, geo.yLines, spTmp);
     }
     double spacing = geo.spacing != 0 ? geo.spacing : cand.step;
     
+    // ★ 2026-10-18 修订：自制定位（findBoardRects + refineGrid）产出的正交几何 →
+    //   读子换成交互算法的 syncCellInfo（sync 非空时）。
     ScanResult res = finishWithGeometry(masked, size, geo.xLines, geo.yLines,
-                                        spacing, multi, offX, offY, &tReadMs);
+                                        spacing, multi, offX, offY, &tReadMs, false, sync, forceSync);
+    if (lane > 1 && res.diag.type == Json::OBJ) res.diag.set("lane", Json::makeInt(lane));
     if (perf) {
         fprintf(stderr, "[perf] scan size=%d found=%d prep=%lldms find=%lldms refine=%lldms read=%lldms total=%lldms\n",
                 size, 1, (long long)tPrepMs, (long long)tFindMs, (long long)tRefineMs,
@@ -1409,13 +1747,24 @@ ScanResult scanSub(const cv::Mat& rgbIn, int size, const ScanHint& hint,
 
 ScanResult scanOnce(const cv::Mat* rgbIn, int size, const ScanHint& hint,
                     const std::vector<ExcludeRect>& exclude, bool probe,
-                    const std::vector<int>* region, const LockedGeo* locked) {
+                    const std::vector<int>* region, const LockedGeo* locked,
+                    const SyncRecogParams* sync, bool forceSync) {
     cv::Mat owned;
     const cv::Mat* rgb = rgbIn;
     double offX = 0, offY = 0;
+    bool directRegion = false;     // ★ 图像本体即 region（未走整屏抓取再裁剪）
     if (!rgb) {
         int ox = 0, oy = 0;
-        if (!captureScreen(owned, ox, oy)) {
+        CapSelect();
+        // ★ 2026-10-18：连线稳态每拍只读「已框定区域」，按 region 直接抓取即可，
+        //   不必整屏抓取后再裁（详见 captureScreenRect 注释）。越界/失败自动回退整屏。
+        if (region && region->size() >= 4 && g_capMode == CapMode::GDI) {
+            directRegion = captureScreenRect(
+                owned, ox, oy,
+                iRound((double)(*region)[0]), iRound((double)(*region)[1]),
+                iRound((double)(*region)[2]), iRound((double)(*region)[3]));
+        }
+        if (!directRegion && !captureScreen(owned, ox, oy)) {
             ScanResult r;
             r.ok = false;
             r.diag = Json::makeObj();
@@ -1434,14 +1783,18 @@ ScanResult scanOnce(const cv::Mat* rgbIn, int size, const ScanHint& hint,
         int oxI = iRound(offX), oyI = iRound(offY);
         int rx0 = iRound((double)(*region)[0]), ry0 = iRound((double)(*region)[1]);
         int rw0 = iRound((double)(*region)[2]), rh0 = iRound((double)(*region)[3]);
-        int rx = rx0 - oxI, ry = ry0 - oyI;
+        // directRegion：图像本体就是该区域，区域在图像内的偏移恒为 0；否则按整屏图内的偏移裁剪。
+        int rx = directRegion ? 0 : rx0 - oxI, ry = directRegion ? 0 : ry0 - oyI;
         int h = rgb->rows, w = rgb->cols;
         rx = std::max(0, std::min(rx, w - 1));
         ry = std::max(0, std::min(ry, h - 1));
         int rw = std::max(1, std::min(rw0, w - rx));
         int rh = std::max(1, std::min(rh0, h - ry));
-        
-        cv::Mat sub = (*rgb)(cv::Rect(rx, ry, rw, rh)).clone();
+        // 子图原点的绝对坐标（bx,by）：用于把绝对坐标的 locked/几何换算成子图局部坐标，
+        // 以及把结果再从局部坐标平移回绝对坐标。
+        int bx = directRegion ? rx0 : rx, by = directRegion ? ry0 : ry;
+
+        cv::Mat sub = directRegion ? owned : (*rgb)(cv::Rect(rx, ry, rw, rh)).clone();
         if (!exclude.empty()) {
             
             maskExcluded(sub, exclude, rx0, ry0);
@@ -1454,23 +1807,23 @@ ScanResult scanOnce(const cv::Mat* rgbIn, int size, const ScanHint& hint,
             lg.has = true;
             lg.spacing = locked->spacing;
             lg.xLines.resize(locked->xLines.size());
-            for (size_t i = 0; i < locked->xLines.size(); ++i) lg.xLines[i] = locked->xLines[i] - rx;
+            for (size_t i = 0; i < locked->xLines.size(); ++i) lg.xLines[i] = locked->xLines[i] - bx;
             lg.yLines.resize(locked->yLines.size());
-            for (size_t i = 0; i < locked->yLines.size(); ++i) lg.yLines[i] = locked->yLines[i] - ry;
+            for (size_t i = 0; i < locked->yLines.size(); ++i) lg.yLines[i] = locked->yLines[i] - by;
             useLocked = &lg;
         }
-        ScanResult res = scanSub(sub, size, ScanHint{}, {}, probe, 0, 0, useLocked);
+        ScanResult res = scanSub(sub, size, ScanHint{}, {}, probe, 0, 0, useLocked, sync, forceSync);
         if (res.found) {
-            shiftJsonNum(res.boardRect, "x", rx);
-            shiftJsonNum(res.boardRect, "y", ry);
-            shiftJsonArr(res.geometry, "x_lines", rx);
-            shiftJsonArr(res.geometry, "y_lines", ry);
-            res.ox = offX + rx;
+            shiftJsonNum(res.boardRect, "x", bx);
+            shiftJsonNum(res.boardRect, "y", by);
+            shiftJsonArr(res.geometry, "x_lines", bx);
+            shiftJsonArr(res.geometry, "y_lines", by);
+            res.ox = offX + rx;      // directRegion 时 offX=rx0、rx=0 → 仍是区域左上角绝对坐标
             res.oy = offY + ry;
         }
         return res;
     }
-    return scanSub(*rgb, size, hint, exclude, probe, offX, offY, locked);
+    return scanSub(*rgb, size, hint, exclude, probe, offX, offY, locked, sync, forceSync);
 }
 
 std::vector<BoardRectCand> snapBoardRects(const cv::Mat& gray, int lineCount, int topn) {

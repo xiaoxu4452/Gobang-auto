@@ -320,7 +320,12 @@ tagDefend: '扫描防守', tagCalc: '计算评估', tagNbest: '多点分析',
     visCropNone: '当前没有图片可裁剪 —— 先「上传图片」或「屏幕截图」',
     visCropSmall: '框选区域太小，请拖一个大一点的矩形',
     visCropDone: '已裁剪（{w} × {h}）', visCropFail: '裁剪失败，图片可能已损坏',
-    visRec: '重新识别', visSave: '保存到历史', visLoad: '加载到练习',
+    visRec: '重新识别', visLoad: '加载到练习',
+    
+    visRc: '识别参数', visRcGeneral: '通用',
+    visRcOn: '识别参数：下面 5 项阈值即时生效、自动保存；点参数里的「通用」可恢复默认',
+    visRcOff: '识别参数已收起（这 5 项阈值仍按当前值生效）',
+    visRcGeneralMsg: '已恢复通用识别参数（引擎默认阈值）',
     visShotBusy: '请选择截图方式（屏幕上弹窗）…',
     visShotFail: '截屏失败：屏幕上没有可截取的内容',
     visWorking: '识别中…',
@@ -331,7 +336,6 @@ tagDefend: '扫描防守', tagCalc: '计算评估', tagNbest: '多点分析',
     visSuspect: '当前图片可能模糊，识别不准确，请人工核对；',
     visPartial: '当前棋盘可能不完整（残盘），已按棋子排布居中加载；',
     visNone: '先上传图片或截屏，再来识别',
-    visSaved: '已保存到历史（主窗口「历史」里可见）',
     visLoaded: '已发送到练习窗口接着下',
     visName: '识图局面',
     visSrc: '识图',
@@ -716,7 +720,12 @@ tagDefend: 'Defence scan', tagCalc: 'Evaluate', tagNbest: 'N-best',
     visCropNone: 'No image to crop - upload one or take a screenshot first',
     visCropSmall: 'Selection too small - drag a larger rectangle',
     visCropDone: 'Cropped ({w} x {h})', visCropFail: 'Crop failed - the image may be broken',
-    visRec: 'Re-recognize', visSave: 'Save to history', visLoad: 'Load to practice',
+    visRec: 'Re-recognize', visLoad: 'Load to practice',
+    
+    visRc: 'Recog params', visRcGeneral: 'General',
+    visRcOn: 'Recognition params: the 5 thresholds below apply instantly and are saved automatically; hit "General" inside the panel to restore defaults',
+    visRcOff: 'Recognition params collapsed (the 5 thresholds still apply at their current values)',
+    visRcGeneralMsg: 'General recognition params restored (engine defaults)',
     visShotBusy: 'Pick a capture mode (popup on screen)…',
     visShotFail: 'Capture failed: nothing to grab on screen',
     visWorking: 'Recognizing…',
@@ -733,7 +742,6 @@ tagDefend: 'Defence scan', tagCalc: 'Evaluate', tagNbest: 'N-best',
     visSuspect: 'The picture may be blurry — result may be inaccurate, please double-check; ',
     visPartial: 'The board may be incomplete (partial view), stones loaded centered; ',
     visNone: 'Upload a picture or take a screenshot first',
-    visSaved: 'Saved to history (visible in the main window under History)',
     visLoaded: 'Sent to the practice window',
     visName: 'Vision capture',
     visSrc: 'Vision',
@@ -986,7 +994,7 @@ function grab() {
    'btn_shell',
    'btn_vis','visPane','visView','visBox','visInput','visImg','visPos','btn_vis_del',
    'btn_vis_prev','btn_vis_next','btn_vis_upload','btn_vis_shot',
-   'btn_vis_rec','btn_vis_save','btn_vis_load','btn_vis_vc','visMsg','file_vis',
+   'btn_vis_rec','btn_vis_rc','visRcBox','btn_vis_load','btn_vis_vc','visMsg','file_vis',
    
    'btn_vis_crop','visCrop','cropStage','cropCanvas','t_visCropTitle','t_visCropHint','t_visCropSize',
    'btn_crop_reset','btn_crop_cancel','btn_crop_ok',
@@ -2149,14 +2157,15 @@ async function analyze(turnMs, topN, lane, side, tag, opt) {
   }
 }
 
+// ★★ 2026-10-19 回归 4.36：预算恢复基线的威胁乘数（对手成五点 ×1.5、活四 ×1.25、
+//   自己已成五/活四 ×0.8 快出）。4.36 就是这么算的 —— 用户要求的「回归调用方式」以此为准。
 function aiTurnBudget() {
-  var base = Math.max(300, S.turnMs || 2000);
-  var me = curColor(), op = 3 - me, rule = engineRule();
-  if (winPoints(G.board, op, rule).length) return Math.round(base * 1.5);
-  if (openFourPoints(G.board, op, rule).length) return Math.round(base * 1.25);
-  if (winPoints(G.board, me, rule).length || openFourPoints(G.board, me, rule).length)
-    return Math.round(base * 0.8);
-  return base;
+  var e = Math.max(300, S.turnMs || 2000);
+  var t = curColor(), n = 3 - t, a = engineRule();
+  if (winPoints(G.board, n, a).length) return Math.round(e * 1.5);
+  if (openFourPoints(G.board, n, a).length) return Math.round(e * 1.25);
+  if (winPoints(G.board, t, a).length || openFourPoints(G.board, t, a).length) return Math.round(e * 0.8);
+  return e;
 }
 
 function heatBudget() {
@@ -2235,21 +2244,19 @@ async function coachPass(gen, fp, ms) {
 
 var COACH_MAX_MS = 8000;
 async function refreshCoach() {
-  
+  // ★ 2026-10-19 回归 4.36：恢复基线的 while 逐轮加深（260 → heatBudget → ×2 … 上限 8s）。
   var want = S.coach && !aiVsAi() && S.mode !== 'place' && S.mode !== 'endgame' &&
              !G.review && !RV_MODE && !G.over;
   if (!want) { clearCoach(); return; }
-  if (isAiColor(curColor())) { clearCoach(); return; }        
-  if (G.busy) return;                                       
+  if (isAiColor(curColor())) { clearCoach(); return; }
+  if (G.busy) return;
   var gen = ++G.coachGen;
   var fp = boardFp();
-  var ms = HEAT_FAST_MS;                    
-  while (gen === G.coachGen && fp === boardFp() && S.coach && !G.busy && !G.over &&
-         !isAiColor(curColor())) {
+  var ms = HEAT_FAST_MS;
+  while (gen === G.coachGen && fp === boardFp() && S.coach && !G.busy && !G.over && !isAiColor(curColor())) {
     var got = await coachPass(gen, fp, ms);
     if (gen !== G.coachGen) return;
     if (got) paint();
-    
     ms = ms < heatBudget() ? heatBudget() : Math.min(ms * 2, COACH_MAX_MS);
   }
 }
@@ -2264,12 +2271,14 @@ async function aiMove() {
   setTurnPill(T('thinking'));
   
   try {
-    var t0 = Date.now();                        
-    
+    var t0 = Date.now();
+
     var budget = aiTurnBudget();
-    var wasRecon = !!G.reconBoost;                 
-    if (wasRecon) { G.reconBoost = false; budget = Math.round(budget * 1.5); }
-    var r = await analyze(budget, 1, null, curColor(), T('tagAiMove'), { exclusive: true, urgent: true });
+    var wasRecon = !!G.reconBoost;
+    if (wasRecon) { G.reconBoost = false; budget = Math.round(budget * 1.5); }   // ★ 4.36：重算 ×1.5
+    // ★★ 2026-10-19 回归 4.36：去掉 VCF/VCT 前置 —— 基线的 aiMove 就是一次独占分析
+    //   （exclusive，不带 noPonder ⇒ 主道 2s 以上自动 ponder），没有 JS 抢跑。
+    var r = await analyze(budget, 1, null, curColor(), T('tagAiMove'), { exclusive: true });
     
     if (myGen !== gAiGen) { G.think = []; G.busy = false; refreshUI(); return; }
     
@@ -2344,7 +2353,7 @@ async function aiAssistOnce() {
     var t0 = Date.now();                        
     
     var ab = aiTurnBudget();                                  
-    var r = await analyze(ab, 1, null, curColor(), T('tagAssist'), { exclusive: true, urgent: true });
+    var r = await analyze(ab, 1, null, curColor(), T('tagAssist'), { exclusive: true });
     if (myGen !== gAiGen) { G.think = []; G.busy = false; refreshUI(); return; }   
     if (S.paused) { G.think = []; G.busy = false; setTurnPill(T('paused')); refreshUI(); return; }   
     var cs = (r && r.candidates) || [];
@@ -3644,7 +3653,7 @@ function toast(msg) {
   setStat(null, msg);
 }
 
-var APP_VERSION = '4.36';
+var APP_VERSION = '4.42';
 
 var UPDATE_URL = AI_REMOTE ? 'https://wwbbj.lanzout.com/b016l4d3id' : 'https://wwbbj.lanzout.com/b016l49aqj';
 var UPDATE_PWD = AI_REMOTE ? '55555' : '15';
@@ -3670,6 +3679,7 @@ function openUpdatePage() {
 function escHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
+var AB_BUILT = false;   // 关于面板是否已渲染（决定 sysMem 走就地刷新还是首次构建）
 function renderAbout() {
   if (!els.about || !els.ab_body) return;
   var h = '';
@@ -3680,7 +3690,9 @@ function renderAbout() {
        '<a href="#" id="ab_upd_lnk" class="ab-upd-lnk">' + escHtml(UPDATE_URL) + '</a>' +
        '<span class="ab-upd-pwd">' + escHtml(T('updPwd')) + ' <b>' + escHtml(UPDATE_PWD) + '</b></span></div>';
 
-  h += renderAboutSys();
+  // ★ 2026-10-27：系统信息单独装在 #abSys 里。宿主每几秒推一条 sysMem，以前是整块
+  //   innerHTML 重写 ⇒ 正读着的时候滚动位置被反复重建，表现为缓慢自动移动。
+  h += '<div id="abSys">' + renderAboutSys() + '</div>';
 
   h += '<div class="ab-h2">' + escHtml(T('aboutGuide')) + '</div>';
   (T('aboutGuideList') || []).forEach(function (sec) {
@@ -3708,14 +3720,34 @@ function renderAbout() {
   h += '<div class="ab-h2">' + escHtml(T('aboutUpdates')) + '</div><ul class="ab-ul ab-news">';
   (T('aboutUpdateList') || []).forEach(function (x) { h += '<li>' + escHtml(x) + '</li>'; });
   h += '</ul>';
+  var keep = AB_BUILT ? els.ab_body.scrollTop : 0;   // 切语言重绘时不要把读者甩回顶部
   els.ab_body.innerHTML = h;
-  
+  AB_BUILT = true;
+  if (keep) els.ab_body.scrollTop = keep;
+
   var bu = document.getElementById('btn_check_update');
   if (bu) bu.onclick = checkUpdate;
   var ul = document.getElementById('ab_upd_lnk');
   if (ul) ul.onclick = function (e) { e.preventDefault(); openUpdatePage(); };
 }
-function openAbout() { renderAbout(); if (els.about) els.about.hidden = false; }
+
+// 只刷新「系统信息」那一小块（内存数字会变），不碰正文、不碰滚动条。
+function refreshAboutSys() {
+  if (!AB_BUILT || !els.about || els.about.hidden || !els.ab_body) return;
+  var host = els.ab_body.querySelector('#abSys');
+  if (!host) { renderAbout(); return; }
+  var html = renderAboutSys();
+  if (host.__last === html) return;                  // 内容没变：DOM 都不碰
+  host.__last = html;
+  var st = els.ab_body.scrollTop;
+  host.innerHTML = html;
+  els.ab_body.scrollTop = st;                        // 高度即便变了也不让读者被顶走
+}
+
+function openAbout() {
+  renderAbout();
+  if (els.about) { els.about.hidden = false; els.ab_body.scrollTop = 0; }
+}
 function closeAbout() { if (els.about) els.about.hidden = true; }
 function wireAbout() {
   if (els.btn_about) els.btn_about.onclick = openAbout;
@@ -3981,6 +4013,9 @@ function visLayout() {
   var h = Math.round((els.board.clientHeight || 480) * 0.56);   
   if (h < 170) h = 170;
   if (h > 460) h = 460;
+  // ★★ 2026-10-19（用户：「点击识别参数，上面的照片框变矮一点（原来的 0.8）」）：
+  //   展开参数面板时照片框让位，高度乘 0.8（留出的空间正好给 5 项参数 + 「通用」那一行）。
+  if (visRc.on) h = Math.round(h * 0.8);
   els.visBox.style.height = h + 'px';
 }
 
@@ -4484,18 +4519,167 @@ function visHandleResult(m) {
     .replace('{b}', String(bl.length)).replace('{w}', String(wh.length)));   
 }
 
-function visSaveHist() {
-  if (!VIS.result || !G.moves.length) { visMsg(T('visNone')); return; }
-  if (visGate()) { visMsg(T('visCountBad')
-    .replace('{b}', String(visCounts().b)).replace('{w}', String(visCounts().w))); return; }  
-  addRecord({
-    ts: Date.now(), src: 'vis', rule: 0, first: 'b',
-    name: T('visName') + ' ' +
-          new Date().toLocaleString(S.lang === 'en' ? 'en-US' : 'zh-CN'),   
-    moves: G.moves.map(function (m) { return [m.x, m.y, m.c]; }),
-    vc: !!VIS.vc,                                   
-  });
-  visMsg(T('visSaved'));
+// ★★ 2026-10-19（用户：「点击识别参数，上面的照片框变矮一点（原来的 0.8），然后这个识别框下面那一行
+//   功能键：重新识别那一行功能键暂时消失掉，进而是 5 个调整参数（没有时间这个选项）调整以及滑动条
+//   的展示，这个里面的参数可以常常恢复到默认通用参数」）：
+//   识图「识别参数」面板 —— 与连线窗同一套同步识别阈值里的 **5 项（不含 interval/时间）**：
+//   灰度偏差 / 黑色偏差 / 白色偏差 / 黑色占比 / 白色占比。每项一个小虚线框：上行「名称 + 数字框」、
+//   下行细滑动条；底部一行「通用」= 载入自制识别引擎的默认阈值（50 / 96 / 96 / 33 / 33）。
+//   · 进入参数模式：照片框高度 × 0.8（见 visLayout），`.vis-acts` 里除「识别参数」本身以外的键收起；
+//   · 值一动就 tellHost({type:'visRecogPreview'})：宿主写进有效参数并立即落盘（单一权威，
+//     关软件再打开不回退默认）；打开窗口时宿主会把磁盘上那份回填（见 onVisHostMsg 的 visRecog）。
+//   · 这 5 项正是「自动吸附盘」下发给视觉服务的 algo=sync/recog 内容（见 host.cpp VselAutoScan）。
+var VIS_RC_DEF = { gray_offset: 50, black_offset: 96, white_offset: 96,
+                   black_percent: 33, white_percent: 33 };
+var VIS_RC_FIELDS = [
+  { k: 'gray_offset',  lo: 0, hi: 255, zh: '灰度偏差', en: 'Gray offset',
+    dh: '识别时灰度容差，越大越容易判成棋子',              de: 'Gray tolerance; larger catches more stones' },
+  { k: 'black_offset', lo: 0, hi: 255, zh: '黑色偏差', en: 'Black offset',
+    dh: '黑子判定的颜色容差，偏大偏小都可能误判',           de: 'Colour tolerance for black stones' },
+  { k: 'black_percent', lo: 0, hi: 100, zh: '黑色占比', en: 'Black ratio',
+    dh: '黑子判定阈值（0-100），偏严可去噪、偏松可救暗子',   de: 'Black-stone threshold (0-100)' },
+  { k: 'white_offset', lo: 0, hi: 255, zh: '白色偏差', en: 'White offset',
+    dh: '白子判定的颜色容差，偏大偏小都可能误判',           de: 'Colour tolerance for white stones' },
+  { k: 'white_percent', lo: 0, hi: 100, zh: '白色占比', en: 'White ratio',
+    dh: '白子判定阈值（0-100），偏严可去噪、偏松可救暗子',   de: 'White-stone threshold (0-100)' }];
+var visRc = { on: false, val: {}, tmr: 0 };
+
+function visRcLabel(f) { return (S.lang === 'en') ? f.en : f.zh; }
+function visRcDesc(f) { return (S.lang === 'en') ? f.de : f.dh; }
+function visRcMax(k) {
+  for (var i = 0; i < VIS_RC_FIELDS.length; i++) if (VIS_RC_FIELDS[i].k === k) return VIS_RC_FIELDS[i].hi;
+  return 255;
+}
+
+function visRcNum(k) {
+  var v = parseInt(visRc.val[k], 10);
+  if (isNaN(v)) v = VIS_RC_DEF[k];
+  return v;
+}
+
+// 面板只在首次用到时构建（识图窗语言跟随启动时的设置，不做二次翻译 —— 与连线窗同口径）
+function visRcBuild() {
+  if (!els.visRcBox || els.visRcBox.childElementCount) return;
+  for (var k in VIS_RC_DEF) if (visRc.val[k] === undefined) visRc.val[k] = VIS_RC_DEF[k];
+  var html = '';
+  for (var i = 0; i < VIS_RC_FIELDS.length; i++) {
+    var f = VIS_RC_FIELDS[i];
+    html += '<div class="vis-rcitem" data-k="' + f.k + '">' +
+      '<div class="vis-rcnameline">' +
+        '<span class="vis-rclab" title="' + visRcDesc(f) + '">' + visRcLabel(f) + '</span>' +
+        '<input class="vis-rcinp" type="text" inputmode="numeric" maxlength="3" value="' +
+          visRcNum(f.k) + '">' +
+      '</div>' +
+      '<input class="vis-rcsld" type="range" min="' + f.lo + '" max="' + f.hi + '" step="1" value="' +
+        visRcNum(f.k) + '">' +
+    '</div>';
+  }
+  html += '<div class="vis-rcbtns">' +
+            '<button class="btn vis-rcbtn-gen"></button>' +
+          '</div>';
+  els.visRcBox.innerHTML = html;
+  var gen = els.visRcBox.querySelector('.vis-rcbtn-gen');
+  if (gen) { gen.textContent = T('visRcGeneral'); gen.onclick = visRcGeneral; }
+  var items = els.visRcBox.querySelectorAll('.vis-rcitem');
+  for (var j = 0; j < items.length; j++) {
+    (function (item) {
+      var k = item.getAttribute('data-k');
+      var sld = item.querySelector('.vis-rcsld'), inp = item.querySelector('.vis-rcinp');
+      sld.addEventListener('input', function () {
+        var v = parseInt(sld.value, 10);
+        if (isNaN(v)) return;
+        visRc.val[k] = v;
+        if (inp) inp.value = String(v);
+        visRcLive();
+      });
+      // 数字框：只认数字；越界/非法则回退到当前值（与连线窗、颜色窗同一口径）
+      inp.addEventListener('input', function () {
+        var raw = String(inp.value).replace(/[^0-9]/g, '');
+        var v = parseInt(raw, 10);
+        if (raw !== '' && !isNaN(v) && v >= 0 && v <= visRcMax(k)) {
+          visRc.val[k] = v;
+          if (sld) sld.value = String(v);
+          visRcLive();
+        }
+        inp.value = raw;
+      });
+      inp.addEventListener('blur', function () {
+        var v = visRcNum(k);
+        visRc.val[k] = v;
+        inp.value = String(v);
+        if (sld) sld.value = String(v);
+        visRcLive();
+      });
+    })(items[j]);
+  }
+}
+
+// 回填（宿主在页面 ready 时把磁盘上正在生效的那份发下来）
+function visRcFill(o) {
+  if (!o) return;
+  for (var i = 0; i < VIS_RC_FIELDS.length; i++) {
+    var k = VIS_RC_FIELDS[i].k;
+    var v = parseInt(o[k], 10);
+    if (!isNaN(v)) visRc.val[k] = v;
+  }
+  visRcPaint();
+}
+
+function visRcPaint() {
+  if (!els.visRcBox) return;
+  var items = els.visRcBox.querySelectorAll('.vis-rcitem');
+  for (var j = 0; j < items.length; j++) {
+    var k = items[j].getAttribute('data-k');
+    var v = visRcNum(k);
+    var sld = items[j].querySelector('.vis-rcsld'), inp = items[j].querySelector('.vis-rcinp');
+    if (sld) sld.value = String(v);
+    if (inp && document.activeElement !== inp) inp.value = String(v);
+  }
+}
+
+function visRcSnapshot() {
+  var o = {};
+  for (var i = 0; i < VIS_RC_FIELDS.length; i++) { var k = VIS_RC_FIELDS[i].k; o[k] = visRcNum(k); }
+  return o;
+}
+
+// 预览即落盘：拖动中不刷屏（150ms 合并），松手后那一发一定会写盘
+function visRcLive() {
+  if (visRc.tmr) clearTimeout(visRc.tmr);
+  visRc.tmr = setTimeout(function () {
+    visRc.tmr = 0;
+    if (!HOST) return;
+    tellHost({ type: 'visRecogPreview', recog: visRcSnapshot() });
+  }, 150);
+}
+
+function visRcGeneral() {
+  for (var i = 0; i < VIS_RC_FIELDS.length; i++) {
+    var k = VIS_RC_FIELDS[i].k;
+    visRc.val[k] = VIS_RC_DEF[k];
+  }
+  visRcPaint();
+  visRcLive();
+  visMsg(T('visRcGeneralMsg'));
+}
+
+function visRcToggle() {
+  visRc.on = !visRc.on;
+  visRcBuild();
+  if (visRc.on) {
+    // 其余功能键"暂时消失"（保留本键作退出入口），面板显出来，照片框矮到 0.8
+    var btns = document.querySelectorAll('#visPane .vis-acts .btn');
+    for (var i = 0; i < btns.length; i++) btns[i].hidden = (btns[i] !== els.btn_vis_rc);
+    els.visRcBox.hidden = false;
+    visRcPaint();
+    visMsg(T('visRcOn'));
+  } else {
+    var btns2 = document.querySelectorAll('#visPane .vis-acts .btn');
+    for (var j = 0; j < btns2.length; j++) btns2[j].hidden = false;
+    els.visRcBox.hidden = true;
+    visMsg(T('visRcOff'));
+  }
+  visLayout();
 }
 
 function visLoadPractice() {
@@ -4639,7 +4823,6 @@ function visGate() {
   var bad = (c.w > c.b) || (c.b - c.w > 1);
   VIS.gateBad = bad;                     
   if (VIS.vc) bad = false;               
-  if (els.btn_vis_save) els.btn_vis_save.disabled = bad;
   if (els.btn_vis_load) els.btn_vis_load.disabled = bad;
   return bad;
 }
@@ -4835,7 +5018,9 @@ function bootVis() {
     els.visImg.title = T('visOpenTip');
   }
   els.btn_vis_rec.onclick = visRecognize;
-  els.btn_vis_save.onclick = visSaveHist;
+  // ★★ 2026-10-19（用户：「识图这个界面上也添加一个识别参数，放到重新识别右面，把保存到历史这个
+  //   功能键给取代掉」）：原「保存到历史」位置改为「识别参数」（开关：再点一次收起）。
+  if (els.btn_vis_rc) els.btn_vis_rc.onclick = visRcToggle;
   els.btn_vis_load.onclick = visLoadPractice;
   if (els.btn_vis_vc) els.btn_vis_vc.onclick = visVcToggle;   
   
@@ -5021,6 +5206,7 @@ function bootVis() {
     else if (m.type === 'visShotFail') visMsg(T('visShotFail'));
     else if (m.type === 'visShotCancel') visMsg('');
     else if (m.type === 'visResult') visHandleResult(m);
+    else if (m.type === 'visRecog') visRcFill(m.recog);   // ★ 宿主回填「识别参数」（磁盘上正在生效那份）
     else if (m.type === 'uiTheme') {
       S.theme = (m.theme === 'light') ? 'light' : 'dark';
       document.body.setAttribute('data-theme', S.theme);
@@ -5946,7 +6132,7 @@ function applyLang() {
   if (els.visPos) els.visPos.title = d.visPillTip;
   if (VIS_MODE && els.visInput && document.activeElement !== els.visInput) els.visInput.placeholder = T('visBoxHintCode');
   if (els.btn_vis_rec) els.btn_vis_rec.textContent = d.visRec;
-  if (els.btn_vis_save) els.btn_vis_save.textContent = d.visSave;
+  if (els.btn_vis_rc) els.btn_vis_rc.textContent = d.visRc;   // ★ 原「保存到历史」位 → 「识别参数」
   if (els.btn_vis_load) els.btn_vis_load.textContent = d.visLoad;
   
   if (els.btn_vis_edit) els.btn_vis_edit.textContent = d.visEdit;
@@ -5996,6 +6182,33 @@ function applyTheme() {
   
   if (HOST) tellHost({ type: 'uiTheme', theme: themeKey(), bg: pageBgHex(), lang: S.lang, cssVars: S.cssVars });
 }
+// ★★ 2026-10-18（用户：「线程多于核心…要齐心协力，而不是相互打架」）：
+//   宿主 host 消息到达时的线程拓扑校正。接线窗不走 boot()（不调 buildSelects），
+//   主界面 boot() 又需要同一套判定 ⇒ 收敏到一个入口，两边都调（幂等，标记只写一次）。
+//   触发条件收窄到 10~12（旧上限 12 与常见中间值 10）：用户自选的 2~9 / 13+ 一律不动。
+window.GB_onHost = function (m) {
+  if (!m) return;
+  try {
+    G.host = G.host || {};
+    G.host.threadsMax = m.threadsMax | 0;
+    G.host.threadsDefault = m.threadsDefault | 0;
+    G.host.cpu = m.cpu | 0;
+    G.host.physCores = m.physCores | 0;
+    G.host.userThreads = m.userThreads | 0;
+    G.host.userHashMB = m.userHashMB | 0;
+  } catch (e0) {}
+  var maxT = m.threadsMax | 0;
+  if (!(maxT >= 1)) return;
+  if (m.userThreads >= MIN_THREADS) S.cores = m.userThreads;
+  if (!(S.cores >= 10 && S.cores <= 12 && maxT > S.cores)) return;
+  if (migFlag('threadsTopo2')) return;
+  var _old = S.cores;
+  S.cores = maxT;
+  try { enginePrefSet(S.cores, S.hashMB); } catch (e1) {}
+  try { save(); } catch (e2) {}
+  try { applyEngineConfig(); } catch (e3) {}
+  try { console.log('[threads] topo migrate ' + _old + ' -> ' + maxT); } catch (e4) {}
+};
 function applyEngineConfig() {
   LocalAI.config(S.cores, S.hashMB);       
   
@@ -8571,6 +8784,18 @@ function buildSelects() {
   if (!(host.threadsMax >= 1)) return;
   renderSysInfo();
   var maxT = Math.max(1, host.threadsMax || 1);
+  // ★★ 2026-10-18（用户：「线程多于核心…要齐心协力，而不是相互打架」）：线程拓扑迁移（一次性）。
+  //   旧上限 = 逻辑核-4（本机 12），存档多停在 10~12。实测这段区间是最差组合：
+  //   比物理核多、又没多到占满 SMT ⇒ Windows 把两个线程塞进同一个物理核的
+  //   两个兄弟（本机兄弟相邻编号），抢同一组执行单元。同盘面 2000ms：
+  //     t=10 2879K nps / d22  ·  t=12 3567K / d29  ·  t=14~16 4.0M+ / d30
+  //   这里把 10~12 抬到新上限；用户之后自己改的值不会被再动（标记已写）。
+  if (S.cores >= 10 && S.cores <= 12 && maxT > S.cores && !migFlag('threadsTopo2')) {
+    var _oldCores = S.cores;
+    S.cores = maxT;
+    try { save(); } catch (eTT) {}
+    try { console.log('[threads] topo migrate ' + _oldCores + ' -> ' + maxT); } catch (eTT2) {}
+  }
   
   // ★★ 2026-10-17：删掉 `S.coresHost !== host.cpu ⇒ S.cores = maxT; save()` ——
   //   它会在「换机器 / host 未就绪（host.cpu 为 undefined）」时把用户手选的线程数
@@ -8973,7 +9198,7 @@ function boot() {
       
       G.sysInfo = m;
       renderSysInfo();
-      if (els.about && !els.about.hidden) renderAbout();
+      refreshAboutSys();   // 只刷系统信息小块，别整块重建
     } else if (m.type === 'sysMem') {
       
       if (G.sysInfo) {
@@ -8983,7 +9208,7 @@ function boot() {
       }
       renderSysInfo();
       renderHashInfo();                                   
-      if (els.about && !els.about.hidden) renderAbout();
+      refreshAboutSys();   // 只刷系统信息小块，别整块重建
     } else if (m.type === 'external') {
       ingestExternal(m.payload || '');
     } else if (m.type === 'historyInbox') {
@@ -9127,6 +9352,25 @@ window.addEventListener('keydown', function (e) {
 }, false);
 
 fitFont();
+
+// ★ 2026-10-18 诊断钩子（真机验证「一手到底发了几次搜索」用）。
+//   加密后外部读不到；不挂 UI、不写盘、无副作用，只在被显式调用时才动作。
+try {
+  window.__gbProbe = {
+    ver: function () { try { return APP_VERSION; } catch (e) { return "?"; } },
+    snap: function () {
+      return { cores: S.cores, hashMB: S.hashMB, turnMs: S.turnMs,
+               aiB: !!S.aiB, aiW: !!S.aiW, mode: S.mode, paused: !!S.paused,
+               busy: !!G.busy, moves: (G.moves || []).length, over: !!G.over };
+    },
+    setAi: function (b, w) {
+      setAiSides(!!b, !!w); S.mode = "pve"; S.paused = false;
+      save(); try { refreshUI(); } catch (e) {} return this.snap();
+    },
+    drop: function (x, y) { return place(x, y, false); },
+    think: function () { try { aiMove(); } catch (e) {} return true; }
+  };
+} catch (e) {}
 
 var GB_BOOT = VIS_MODE ? bootVis : (RV_MODE ? bootReview : boot);
 if (document.readyState === 'loading') {
