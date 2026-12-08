@@ -2141,12 +2141,15 @@ function dbDrawBoardText(ctx, pad, gap) {
     while (ctx.measureText(lines[0]).width > maxW && fs > 7) {
       fs -= 0.5; ctx.font = '700 ' + fs.toFixed(1) + 'px "Segoe UI",system-ui,sans-serif';
     }
-    // YixinBoard winrate2colorstr(): 胜率文字按 HSV 着色
-    // （hue=(100-wr)*1.8°, sat=0/83/20+0.6*wr, val=100），普通注释用行棋方颜色。
+    // 胜率颜色按数值分档记录：高=蓝紫 / 中=蓝 / 低=蓝白（恢复上一步的解析表现）。
+    // 普通注释统一青色，不再随行棋方变色，避免黑子上出现看不清的白字。
     var pct = String(txt).match(/(-?\d+(?:\.\d+)?)%/);
-    var ink = whiteToMove ? '#ffffff' : '#000000';
-    if (pct) ink = yxWinrateInk(parseFloat(pct[1]));
-    // 文字右移，避免盖住中央的行棋方提示点；多行时整体上下错开。
+    var ink = '#0a6f74';
+    if (pct) {
+      var pv = parseFloat(pct[1]);
+      ink = pv >= 60 ? '#6366f1' : (pv >= 30 ? '#38bdf8' : '#bae6fd');
+    }
+    // 文字右移，避免盖住中央的提示点；多行时整体上下错开。
     var tx = px + (lines.length > 1 ? gap * 0.20 : gap * 0.24);
     ctx.lineWidth = Math.max(1.6, fs * 0.22);
     ctx.strokeStyle = 'rgba(255,255,255,.96)';
