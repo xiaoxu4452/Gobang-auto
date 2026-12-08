@@ -1473,7 +1473,7 @@ function grab() {
    'openBar','openHint','boardFoot','swapPop','t_swapTtl','btn_swap_first','btn_swap_second',
    't_code','inp_code','btn_copy','btn_paste','btn_import_code','inp_code_file','btn_load',
    't_dbTtl','btn_dbSave','btn_dbNew','btn_dbOpen','btn_dbClear','btn_dbAnnot','dbNameTag',
-   'btn_review','btn_dapu','rvBar','rvGroup','btn_recite','btn_replay','rvMiss',
+   'btn_review','rvBar','rvGroup','btn_recite','btn_replay','rvMiss',
    'btn_rv_prev','btn_rv_next','btn_rv_exit','rvPos','btn_redo_rv','btn_save_rv','btn_rv_hist',
    'btn_rv_play','rvSpeed','btn_rv_first','btn_rv_prev2','btn_rv_next2','btn_rv_last',
    'btn_rv_copy','btn_rv_paste',
@@ -1996,6 +1996,13 @@ function fitStoneNum(ctx, txt, px, r, weight) {
 }
 
 
+// localStorage 里的 JSON 可能被旧版本/外部工具写坏；解析失败时不能让整个页面初始化中断。
+function safeJsonParse(text, fallback) {
+  if (text == null) return fallback;
+  try { var v = JSON.parse(text); return (v === undefined || v === null) ? fallback : v; }
+  catch (e) { return fallback; }
+}
+
 /* gen = 棋谱库会话号：每次选择/清除库都递增。宿主查询回包会带回 gen，
    旧会话的 marks 即使晚到也不会盖到新库上（切库残留的根因）。 */
 var DB_BOOK = {active:false, path:'', file:'', marks:[], key:'', timer:0, seq:0, waitTimer:0,
@@ -2105,11 +2112,18 @@ function dbDrawBoardText(ctx, pad, gap) {
     if (!mk || !(mk.x >= 0) || !(mk.x < N) || !(mk.y >= 0) || !(mk.y < N)) return;
     if (G.board[mk.y] && G.board[mk.y][mk.x]) return;
     var px = pad + mk.x * gap, py = pad + mk.y * gap;
-    // 蓝档：打开棋谱库/打谱时落在格子中央的库着法提示点（对齐 YixinBoard）。
+    // YixinBoard refresh_board_at(): 库着法提示点用「行棋方」颜色
+    // （其 pixbuf 索引 12 / 13 = 黑点 / 白点），与评估圆无关。
+    var whiteToMove = (curColor() === 2);
     ctx.beginPath();
     ctx.arc(px, py, Math.max(2.2, gap * 0.09), 0, Math.PI * 2);
-    ctx.fillStyle = '#38bdf8';
+    ctx.fillStyle = whiteToMove ? '#ffffff' : '#000000';
     ctx.fill();
+    if (whiteToMove) {
+      ctx.lineWidth = Math.max(0.8, gap * 0.016);
+      ctx.strokeStyle = 'rgba(0,0,0,.62)';
+      ctx.stroke();
+    }
     var txt = dbClipText(mk.t);
     if (!txt) return;
     var chars = Array.from(txt);
@@ -2127,14 +2141,12 @@ function dbDrawBoardText(ctx, pad, gap) {
     while (ctx.measureText(lines[0]).width > maxW && fs > 7) {
       fs -= 0.5; ctx.font = '700 ' + fs.toFixed(1) + 'px "Segoe UI",system-ui,sans-serif';
     }
-    // 胜率颜色也随数值分档记录：高=蓝紫 / 中=蓝 / 低=蓝白（对齐 YixinBoard 的痕迹）。
+    // YixinBoard winrate2colorstr(): 胜率文字按 HSV 着色
+    // （hue=(100-wr)*1.8°, sat=0/83/20+0.6*wr, val=100），普通注释用行棋方颜色。
     var pct = String(txt).match(/(-?\d+(?:\.\d+)?)%/);
-    var ink = '#0a6f74';
-    if (pct) {
-      var pv = parseFloat(pct[1]);
-      ink = pv >= 60 ? '#6366f1' : (pv >= 30 ? '#38bdf8' : '#bae6fd');
-    }
-    // 文字右移，避免盖住中央的蓝色圆点；多行时整体上下错开。
+    var ink = whiteToMove ? '#ffffff' : '#000000';
+    if (pct) ink = yxWinrateInk(parseFloat(pct[1]));
+    // 文字右移，避免盖住中央的行棋方提示点；多行时整体上下错开。
     var tx = px + (lines.length > 1 ? gap * 0.20 : gap * 0.24);
     ctx.lineWidth = Math.max(1.6, fs * 0.22);
     ctx.strokeStyle = 'rgba(255,255,255,.96)';
@@ -2151,6 +2163,22 @@ function dbDrawBoardText(ctx, pad, gap) {
 function dbClipText(s) {
   var arr = Array.from(String(s == null ? '' : s).replace(/[\r\n\t\b]/g, ''));
   return arr.slice(0, 5).join('');
+}
+
+// YixinBoard winrate2colorstr() 的 JS 等价实现。
+// 参数取自其 settings.txt: loss=0, win=83, min=20, max=80, value=100。
+function yxWinrateInk(pv) {
+  pv = Math.max(0, Math.min(100, Number(pv) || 0));
+  var h = (100 - pv) * 1.8;
+  var s = (pv <= 0 ? 0 : (pv >= 100 ? 83 : 20 + 60 * pv / 100)) / 100;
+  if (s <= 0) return '#ffffff';
+  var c = s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = 1 - c;
+  var r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  function hx(v) { return ('0' + Math.max(0, Math.min(255, Math.round((v + m) * 255))).toString(16)).slice(-2); }
+  return '#' + hx(r) + hx(g) + hx(b);
 }
 
 function paint() {
@@ -2206,7 +2234,7 @@ function paint() {
     ctx.fillText(num, even(size - aMid), even(pad + i * gap) + dyN);
   }
 
-  ctx.fillStyle = '#bae6fd'; // 星位：蓝白档
+  ctx.fillStyle = '#000000'; // 星位：固定黑点（对齐 YixinBoard 的棋盘底图）
   [[3, 3], [11, 3], [7, 7], [3, 11], [11, 11]].forEach(function (s) {
     ctx.beginPath();
     ctx.arc(pad + s[0] * gap, pad + s[1] * gap, Math.max(1.6, gap * 0.09), 0, Math.PI * 2);
@@ -2325,7 +2353,7 @@ function paint() {
 
   if (G.busy && G.think.length && aiDecorOn()) {
     var t = (Date.now() % 1200) / 1200;
-    ctx.strokeStyle = '#818cf8'; // 蓝紫档：思考中的落点圆点
+    ctx.strokeStyle = '#7a5af8'; // 评估圆沿用原有紫色脉动，不随库提示点改动
     ctx.lineWidth = Math.max(1.6, gap * 0.07);
     G.think.forEach(function (p, i) {
       var a = 0.25 + 0.6 * (0.5 + 0.5 * Math.sin((t + i / G.think.length) * Math.PI * 2));
@@ -2422,10 +2450,10 @@ function paint() {
       if (mk.tier < 0 && mk.inline) {
         
         var isW = !!mk.col;
-        ctx.fillStyle = isW ? 'rgba(165,180,252,.30)' : 'rgba(99,102,241,.30)';
+        ctx.fillStyle = isW ? 'rgba(86,182,240,.28)' : 'rgba(148,118,246,.28)';
         ctx.fill();
         ctx.lineWidth = Math.max(1.2, gap * 0.030);
-        ctx.strokeStyle = isW ? 'rgba(129,140,248,.95)' : 'rgba(79,70,229,.95)';
+        ctx.strokeStyle = isW ? 'rgba(44,158,224,.95)' : 'rgba(126,92,246,.95)';
         ctx.stroke();
       } else {
         ctx.fillStyle = pal.badge; ctx.fill();
@@ -2773,16 +2801,16 @@ function aiDecorOn() { return !RV_MODE && !G.review && (!RVA_MODE || !!RVA.anaOp
 function pvOverlayOn() { return aiDecorOn() && (RVA_MODE || (S.mode !== 'place' && S.mode !== 'endgame')); }
 
 // ---- analysis marks: thin ring + translucent fill, rank colour, win rate / score ----
-// 蓝紫档：人机对弈计算时的候选点。星位=蓝白、库着法=蓝、计算=蓝紫，三档分类。
+// 评估圆沿用原有着色逻辑：青→绿→黄绿按名次分档，不随星位/库提示点改动。
 var LIVE_MARK_PAL = [
-  { fill: 'rgba(129,140,248,.38)', ring: 'rgba(99,102,241,.98)' },
-  { fill: 'rgba(129,140,248,.32)', ring: 'rgba(99,102,241,.90)' },
-  { fill: 'rgba(129,140,248,.28)', ring: 'rgba(99,102,241,.82)' },
-  { fill: 'rgba(129,140,248,.24)', ring: 'rgba(99,102,241,.74)' },
-  { fill: 'rgba(129,140,248,.21)', ring: 'rgba(99,102,241,.66)' },
-  { fill: 'rgba(129,140,248,.18)', ring: 'rgba(99,102,241,.58)' },
-  { fill: 'rgba(129,140,248,.16)', ring: 'rgba(99,102,241,.50)' },
-  { fill: 'rgba(129,140,248,.14)', ring: 'rgba(99,102,241,.44)' },
+  { fill: 'rgba(0,194,201,.34)',  ring: 'rgba(0,210,218,.98)' },
+  { fill: 'rgba(96,200,120,.30)', ring: 'rgba(110,214,134,.96)' },
+  { fill: 'rgba(196,216,86,.30)', ring: 'rgba(212,228,104,.96)' },
+  { fill: 'rgba(196,216,86,.20)', ring: 'rgba(212,228,104,.80)' },
+  { fill: 'rgba(196,216,86,.17)', ring: 'rgba(212,228,104,.70)' },
+  { fill: 'rgba(196,216,86,.15)', ring: 'rgba(212,228,104,.62)' },
+  { fill: 'rgba(196,216,86,.13)', ring: 'rgba(212,228,104,.55)' },
+  { fill: 'rgba(196,216,86,.11)', ring: 'rgba(212,228,104,.48)' },
 ];
 function drawRingLabels(ctx, px, py, r, topTxt, botTxt, fsScale, fitF) {
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
@@ -3598,15 +3626,15 @@ var HEAT_PAL = [
   ['rgba(0,191,165,.60)', 'rgba(120,200,80,.55)', 'rgba(255,179,193,.55)', 'rgba(255,200,215,.42)'],
 ];
 
-// 平衡点属于"计算"档：蓝紫系，用明度区分梯队。
+// 平衡点/梯队 badge 沿用原有着色，不随库提示点改动。
 var ANA_PAL = [
-  { badge: 'rgba(99,102,241,.95)',  ring: 'rgba(255,255,255,.95)' },
-  { badge: 'rgba(129,140,248,.95)', ring: 'rgba(255,255,255,.95)' },
-  { badge: 'rgba(151,160,250,.95)', ring: 'rgba(255,255,255,.95)' },
-  { badge: 'rgba(171,178,251,.95)', ring: 'rgba(255,255,255,.95)' },
-  { badge: 'rgba(191,196,252,.95)', ring: 'rgba(255,255,255,.95)' },
+  { badge: 'rgba(0,170,178,.95)',  ring: 'rgba(255,255,255,.95)' },
+  { badge: 'rgba(70,168,96,.95)',  ring: 'rgba(255,255,255,.95)' },
+  { badge: 'rgba(150,172,40,.95)', ring: 'rgba(255,255,255,.95)' },
+  { badge: 'rgba(150,172,40,.95)', ring: 'rgba(255,255,255,.95)' },
+  { badge: 'rgba(150,172,40,.95)', ring: 'rgba(255,255,255,.95)' },
 ];
-var ANA_BAL = { badge: 'rgba(129,140,248,.95)', ring: 'rgba(255,255,255,.95)' };
+var ANA_BAL = { badge: 'rgba(124,77,255,.95)', ring: 'rgba(255,255,255,.95)' };
 
 function anaInlineMetrics(ctx, mk, mr) {
   var multi = String(mk.badge).length > 1;
@@ -7194,7 +7222,7 @@ function visBoardCtx(ev) {
 
 function bootVis() {
   try {
-    var st = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}');
+    var st = safeJsonParse(localStorage.getItem('gbcalc.settings.v1'), {});
     if (st && (st.theme === 'light' || st.theme === 'dark' || st.theme === 'custom')) S.theme = st.theme;
     if (st && (st.customBase === 'light' || st.customBase === 'dark')) S.customBase = st.customBase;
     if (st && st.lang) S.lang = (st.lang === 'en') ? 'en' : 'zh';
@@ -7926,7 +7954,7 @@ function rvaEl(id) { return document.getElementById(id); }
 
 function rvaLoadPrefs() {
   try {
-    var o = JSON.parse(localStorage.getItem(RVA_PREF_KEY) || 'null') || {};
+    var o = safeJsonParse(localStorage.getItem(RVA_PREF_KEY), null) || {};
     if (o.mode === 'both' || o.mode === 'black' || o.mode === 'white') RVA.mode = o.mode;
     if (o.chart === 'bar' || o.chart === 'line') RVA.chart = o.chart;
     if (o.show === 'win' || o.show === 'eval') RVA.show = o.show;
@@ -7967,7 +7995,7 @@ function rvaSaveGameSoon() {
 function markRuleManual() {
   S.ruleManual = true;
   try {
-    var st = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}') || {};
+    var st = safeJsonParse(localStorage.getItem('gbcalc.settings.v1'), {}) || {};
     st.ruleManual = true;
     localStorage.setItem('gbcalc.settings.v1', JSON.stringify(st));
   } catch (e) {}
@@ -7975,14 +8003,14 @@ function markRuleManual() {
 function ruleManualOn() {
   if (S.ruleManual) return true;
   try {
-    var st = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}') || {};
+    var st = safeJsonParse(localStorage.getItem('gbcalc.settings.v1'), {}) || {};
     return !!st.ruleManual;
   } catch (e) { return false; }
 }
 function rvaSaveRuleSetting(r) {
   S.rule = r;
   try {
-    var st = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}') || {};
+    var st = safeJsonParse(localStorage.getItem('gbcalc.settings.v1'), {}) || {};
     st.rule = r;
     localStorage.setItem('gbcalc.settings.v1', JSON.stringify(st));
   } catch (e) {}
@@ -8322,7 +8350,7 @@ function rvaPersistShow() {
   S.showNum = !!RVA.showNum;
   S.coordOn = RVA.coordOn !== false;
   try {
-    var st = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}') || {};
+    var st = safeJsonParse(localStorage.getItem('gbcalc.settings.v1'), {}) || {};
     st.showNum = S.showNum; st.coordOn = S.coordOn;
     localStorage.setItem('gbcalc.settings.v1', JSON.stringify(st));
   } catch (eS) {}
@@ -8616,7 +8644,7 @@ function rvaExportBoardPng() {
   ctx.lineWidth = 3.2;
   ctx.strokeRect(pad, pad, gap * (N - 1), gap * (N - 1));
 
-  ctx.fillStyle = '#bae6fd'; // 星位：蓝白档
+  ctx.fillStyle = '#000000'; // 星位：固定黑点
   [[3, 3], [11, 3], [7, 7], [3, 11], [11, 11]].forEach(function (s) {
     ctx.beginPath();
     ctx.arc(pad + s[0] * gap, pad + s[1] * gap, Math.max(3, gap * 0.085), 0, Math.PI * 2);
@@ -9239,7 +9267,7 @@ function batchSave() {
 }
 function batchLoadPref() {
   try {
-    var arr = JSON.parse(localStorage.getItem(BATCH_KEY) || '[]');
+    var arr = safeJsonParse(localStorage.getItem(BATCH_KEY), []);
     if (!Array.isArray(arr)) return;
     arr.slice(0, BATCH_LIMIT).forEach(function (o) {
       if (!o || !o.code) return;
@@ -9259,7 +9287,7 @@ function batchLoadPref() {
     });
         BATCH.items.sort(function (a, b) { return (+b.created || 0) - (+a.created || 0); });
         try {
-      var g = JSON.parse(localStorage.getItem(BATCH_GRP_KEY) || '{}');
+      var g = safeJsonParse(localStorage.getItem(BATCH_GRP_KEY), {});
       if (g && Array.isArray(g.groups)) {
         BATCH.groups = g.groups.filter(function (x) { return typeof x === 'string' && x; }).slice(0, 200);
       }
@@ -9937,7 +9965,7 @@ function rvaLayoutSave() {
 }
 function rvaLayoutLoad() {
   try {
-    var o = JSON.parse(localStorage.getItem(RVA_LAYOUT_KEY) || 'null');
+    var o = safeJsonParse(localStorage.getItem(RVA_LAYOUT_KEY), null);
     return (o && typeof o === 'object') ? o : null;
   } catch (e) { return null; }
 }
@@ -15324,7 +15352,7 @@ function rvcApplySnap(sn) {
 }
 function bootRvc() {
   var st = {};
-  try { st = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}') || {}; } catch (e0) {}
+  try { st = safeJsonParse(localStorage.getItem('gbcalc.settings.v1'), {}) || {}; } catch (e0) {}
   if (st.theme) S.theme = st.theme;
   if (st.customBase) S.customBase = st.customBase;
   if (st.cssVars) { S.cssVars = st.cssVars; applyColorVars(st.cssVars); }
@@ -15364,7 +15392,7 @@ function bootRvc() {
 
 function bootReviewAnalyze() {
   try {
-    var st = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}');
+    var st = safeJsonParse(localStorage.getItem('gbcalc.settings.v1'), {});
     if (st && (st.theme === 'light' || st.theme === 'dark' || st.theme === 'custom')) S.theme = st.theme;
     if (st && (st.customBase === 'light' || st.customBase === 'dark')) S.customBase = st.customBase;
     if (st && st.boardColor) S.boardColor = st.boardColor;
@@ -15793,7 +15821,7 @@ try {
 function bootReview() {
 
   try {
-    var rvst = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}');
+    var rvst = safeJsonParse(localStorage.getItem('gbcalc.settings.v1'), {});
     if (rvst && (rvst.theme === 'light' || rvst.theme === 'dark' || rvst.theme === 'custom')) S.theme = rvst.theme;
     if (rvst && (rvst.customBase === 'light' || rvst.customBase === 'dark')) S.customBase = rvst.customBase;
 
@@ -15815,7 +15843,7 @@ function bootReview() {
   window.addEventListener('storage', function (ev) {
     if (ev.key !== 'gbcalc.settings.v1' || !ev.newValue) return;
     try {
-      var st = JSON.parse(ev.newValue);
+      var st = safeJsonParse(ev.newValue, null);
       if (typeof st.previewOn === 'boolean' && st.previewOn !== S.previewOn) {
         S.previewOn = st.previewOn;
         paint();
@@ -16959,7 +16987,6 @@ function applyLang() {
   els.btn_mv_left.title = d.mvLeftT; els.btn_mv_right.title = d.mvRightT;
   els.btn_save.textContent = d.savePos;
   els.btn_review.textContent = d.review;
-  if (els.btn_dapu) els.btn_dapu.textContent = d.dapu;
   if (els.btn_rv_copy) els.btn_rv_copy.textContent = d.rvCopyCode;
   if (els.btn_rv_paste) els.btn_rv_paste.textContent = d.rvPasteCode;
   if (els.btn_rv_first) els.btn_rv_first.title = d.first;
@@ -17616,7 +17643,7 @@ function cpPaintThemes() {
 var CP_HIST_KEY = 'gbcalc.themeHist.v1';
 function cpHistAll() {
   try {
-    var a = JSON.parse(localStorage.getItem(CP_HIST_KEY) || '[]');
+    var a = safeJsonParse(localStorage.getItem(CP_HIST_KEY), []);
     return Array.isArray(a) ? a.filter(function (x) {
       return x && (cpNormHex(x.page) || cpNormHex(x.board));
     }) : [];
@@ -18076,7 +18103,7 @@ function enginePrefEnsure() {
   var pc = prefGet('cores', 0), ph = prefGet('hashMB', 0);
   if (!(pc >= MIN_THREADS) || !(ph >= 1)) {
     try {
-      var s = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}');
+      var s = safeJsonParse(localStorage.getItem('gbcalc.settings.v1'), {});
       if (!(pc >= MIN_THREADS) && s.cores >= MIN_THREADS) pc = s.cores;
       if (!(ph >= 1) && s.hashMB >= 1) ph = s.hashMB;
     } catch (e) {}
@@ -22687,11 +22714,6 @@ function boot() {
   });
   footPopsWatch();   
     els.btn_review.onclick = function () { tellHost({ type: 'openReviewApp' }); };
-  // 打谱：恢复老版纯复盘模式（?rv=1），把当前局面代码带过去，棋盘下只留打谱按键。
-  if (els.btn_dapu) els.btn_dapu.onclick = function () {
-    try { localStorage.setItem('gbcalc_dapu_code', buildCode() || ''); } catch (eL) {}
-    try { location.href = String(location.pathname || 'calc.html') + '?rv=1'; } catch (eN) {}
-  };
 
   function linkVisMutex() {  }
   if (els.btn_link) els.btn_link.onclick = function () { tellHost({ type: 'openLink' }); };
@@ -22854,7 +22876,8 @@ function boot() {
   }
   // 新建棋谱后让引擎深算多一点走势，把胜率候选点写回库，留下可回看的"计算痕迹"。
   async function dbTraceNewBook() {
-    if (!DB_BOOK.active || !DB_BOOK.writable) return;
+    // 不跟正在落子/常驻分析抢引擎：抢预算会让 AI 每手明显变慢。
+    if (G.busy || !DB_BOOK.active || !DB_BOOK.writable) return;
     var fp = boardFp();
     try { setStat(null, T('dbTraceRun')); } catch (eS) {}
     try {
@@ -22862,7 +22885,11 @@ function boot() {
                             { exclusive: true, noPonder: true });
       var cs = (r && r.candidates) || [];
       if (fp !== boardFp() || !DB_BOOK.active || !DB_BOOK.writable) return;
-      cs = cs.slice(0, 8);
+      // 引擎结果可能带越界/空候选，先过滤再落库，避免把坏坐标送进宿主命令。
+      cs = cs.filter(function (c) {
+        return c && Number.isInteger(c.x) && Number.isInteger(c.y) &&
+               c.x >= 0 && c.x < N && c.y >= 0 && c.y < N;
+      }).slice(0, 8);
       if (!cs.length) { setStat(null, T('dbTraceEmpty')); return; }
       cs.forEach(function (c, i) {
         var wr = (typeof c.winrate === 'number') ? c.winrate : 0.5;
@@ -23500,8 +23527,13 @@ function boot() {
         else if (m.action === 'open') setStat(null, T('dbOpened').replace('{n}', String(m.n || 0)).replace('{name}', nm) + (m.rule != null ? ' · ' + T('dbRuleFollow').replace('{r}', String(m.rule)) : ''));
         else if (m.action === 'new') {
           setStat(null, T('dbCreated').replace('{name}', nm) + ' · ' + T('dbKeyHint'));
-          // 让快捷键提示先留在 log 栏，再启动引擎痕迹计算。
-          setTimeout(function () { try { dbTraceNewBook(); } catch (eTr) {} }, 900);
+          // 让快捷键提示先留在 log 栏，等当前 AI 一手结束后再启动痕迹计算。
+          setTimeout(function () {
+            try {
+              if (G.busy) setTimeout(function () { try { dbTraceNewBook(); } catch (eTr2) {} }, 2200);
+              else dbTraceNewBook();
+            } catch (eTr) {}
+          }, 900);
         }
         else if (/^(editComment|editTVD|deleteOne|deleteAll)$/.test(m.action)) setStat(null, T('dbEditDone'));
         else setStat(null, T('dbSaved').replace('{n}', String(m.n || 0)).replace('{name}', nm));
@@ -24298,11 +24330,33 @@ try {
 var GB_BOOT = SET_MODE ? bootSet
   : (LINK_MODE ? bootLink : (VIS_MODE ? bootVis
     : (RVA_MODE ? bootReviewAnalyze : (RVC_MODE ? bootRvc : (RV_MODE ? bootReview : boot)))));
+// 单个异步回调抛错不该拖垮整个页面：记到宿主日志即可，用户的棋局继续可用。
+if (!window.__gbErrHook) {
+  window.__gbErrHook = true;
+  window.addEventListener('error', function (ev) {
+    try {
+      if (window.tellHost) tellHost({ type: 'log', text: '[ui] error: ' +
+        String((ev && ev.message) || 'unknown') + ' @' + String((ev && ev.filename) || '').slice(-40) });
+    } catch (e) {}
+  });
+  window.addEventListener('unhandledrejection', function (ev) {
+    try {
+      var r = ev && ev.reason;
+      if (window.tellHost) tellHost({ type: 'log', text: '[ui] rejected: ' +
+        String((r && (r.message || r)) || 'unknown').slice(0, 160) });
+    } catch (e) {}
+  });
+}
+function gbBootSafe() {
+  try { GB_BOOT(); } catch (eB) {
+    try { if (window.tellHost) tellHost({ type: 'log', text: '[ui] boot failed: ' + String(eB && eB.message || eB) }); } catch (e2) {}
+  }
+  if (!SET_MODE) { try { sfxWarmSoon(); } catch (eS) {} }
+}
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', function () { GB_BOOT(); if (!SET_MODE) sfxWarmSoon(); });
+  document.addEventListener('DOMContentLoaded', gbBootSafe);
 } else {
-  GB_BOOT();
-  if (!SET_MODE) sfxWarmSoon();
+  gbBootSafe();
 }
 
 // Cross-window state: the settings WebView writes gbcalc.setwin.v1, this page applies it. The
@@ -24449,7 +24503,7 @@ function lkPaintBoard() {
     ctx.fillText(String.fromCharCode(65 + i), cx, oy + span + gapPx + cell * (R.coord / 2));
   }
 
-  ctx.fillStyle = '#bae6fd'; // 星位：蓝白档
+  ctx.fillStyle = '#000000'; // 星位：固定黑点
   [3, 7, 11].forEach(function (sa) {
     [3, 7, 11].forEach(function (sb) {
       ctx.beginPath();
@@ -24586,7 +24640,7 @@ function bootLink() {
     try { localStorage.removeItem('gbcalc.settings.link.v1'); } catch (eLK) {}
     // the link window STARTS from the main window's current settings: look fields AND
     // every AI parameter (cores / hash / weights / turnMs / aiB / aiW / rule ...)
-    var st = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}');
+    var st = safeJsonParse(localStorage.getItem('gbcalc.settings.v1'), {});
     for (var k in st) if (S.hasOwnProperty(k)) S[k] = st[k];
     var rgLk = loadRuleGlobal();
     if (rgLk != null) S.rule = rgLk;
@@ -25282,7 +25336,7 @@ function bootLink() {
     // storage events reach other windows only and wait for the next write, so a link window
     // opened later would never start pondering: read the shared key on boot.
     try {
-      var _bst = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}');
+      var _bst = safeJsonParse(localStorage.getItem('gbcalc.settings.v1'), {});
       if (_bst && typeof _bst.bgThink === 'boolean') BS.bgThink = _bst.bgThink;
     } catch (eBT) {}
     if (typeof BS.bgThink !== 'boolean') BS.bgThink = false;

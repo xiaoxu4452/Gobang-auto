@@ -347,10 +347,30 @@ static void LogMsg(const std::string& s) {
   fclose(f);
 }
 
+// 工作线程可能在主窗关闭/重建 WebView 的同时投递消息。先原子取走并 AddRef，
+// 用完再 Release，避免 g_webview 被别的线程 Release 后出现 use-after-free。
+static ICoreWebView2* WebviewAcquire() {
+  ICoreWebView2* p = reinterpret_cast<ICoreWebView2*>(
+      InterlockedCompareExchangePointer(reinterpret_cast<PVOID*>(&g_webview), nullptr, nullptr));
+  if (p) p->AddRef();
+  return p;
+}
+static void WebviewReleaseCurrent() {
+  ICoreWebView2* p = reinterpret_cast<ICoreWebView2*>(
+      InterlockedExchangePointer(reinterpret_cast<PVOID*>(&g_webview), nullptr));
+  if (p) p->Release();
+}
+
 static void PostToPage(const std::string& json) {
-  if (!g_webview) { g_pending = json; return; }
+  ICoreWebView2* wv = WebviewAcquire();
+  if (!wv) {
+    std::lock_guard<std::mutex> lk(g_outboxMtx);
+    g_pending = json;
+    return;
+  }
   std::wstring w = Utf8ToWide(json);
-  g_webview->PostWebMessageAsJson(w.c_str());
+  wv->PostWebMessageAsJson(w.c_str());
+  wv->Release();
 }
 
 static const UINT_PTR kMainTimerOutbox = 6;
@@ -749,6 +769,16 @@ struct DbProc {
     std::string pending;
     char rb[8192];
     bool found = false;
+    auto consume = [&]() {
+      size_t pos;
+      while ((pos = pending.find('\n')) != std::string::npos) {
+        std::string line = pending.substr(0, pos);
+        pending.erase(0, pos + 1);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (lines.size() < 4 * 1024 * 1024) { lines += line; lines += '\n'; }
+        if (line.find(token) != std::string::npos) found = true;
+      }
+    };
     ULONGLONG t0 = GetTickCount64();
     while (GetTickCount64() - t0 < timeoutMs) {
       DWORD avail = 0;
@@ -759,8 +789,10 @@ struct DbProc {
             if (!ReadFile(outR, rb, avail, &n, nullptr) || !n) break;
             pending.append(rb, n);
           }
+          consume();  // 子进程可能写完 token 立刻退出，尾包也要判定成功
           break;
         }
+        Sleep(2);   // 让出 CPU：空转等 120s 会把整个主线程拖慢
         continue;
       }
       DWORD n = 0, want = avail > (DWORD)sizeof(rb) ? (DWORD)sizeof(rb) : avail;
@@ -4640,10 +4672,12 @@ class MsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
     }
 
     if (s.find("\"ready\"") != std::string::npos) {
-      if (!g_pending.empty()) {
-        std::string p = g_pending; g_pending.clear();
-        PostToPage(p);
+      std::string p;
+      {
+        std::lock_guard<std::mutex> lk(g_outboxMtx);
+        p.swap(g_pending);
       }
+      if (!p.empty()) PostToPage(p);
       
       SaveUiPrefs(s);
       g_uiDark = (JsonStrAfterDecoded(s, JKey("theme").c_str()) != "light");
@@ -5637,7 +5671,7 @@ static void RecoverMainWebView() {
   lastRecover = now;
   if (kind == (int)COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
     LogMsg("[wv2] browser process exited -> rebuild environment/controller");
-    if (g_webview) { g_webview->Release(); g_webview = nullptr; }
+    WebviewReleaseCurrent();
     if (g_controller) { g_controller->Release(); g_controller = nullptr; }
     if (g_env) { g_env->Release(); g_env = nullptr; }
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
@@ -9561,7 +9595,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
           g_mainCtrlRebuilds++;
           LogMsg("[ui] 页面始终无 ready ⇒ 重建 WebView2 控制器（换渲染进程）#" +
                  std::to_string(g_mainCtrlRebuilds) + "/2");
-          if (g_webview) { g_webview->Release(); g_webview = nullptr; }
+          WebviewReleaseCurrent();
           if (g_controller) { g_controller->Release(); g_controller = nullptr; }
           g_mainReloads = 0;
           g_env->CreateCoreWebView2Controller(g_hwnd, new CtlHandler());
@@ -9974,10 +10008,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 #endif
   if (!argCodeFile.empty()) {
     std::string fm = OpenFileMsgFromPath(argCodeFile);
-    if (!fm.empty()) g_pending = fm;
+    if (!fm.empty()) { std::lock_guard<std::mutex> lk(g_outboxMtx); g_pending = fm; }
   } else if (!argPayload.empty()) {
     std::string msg = "{\"type\":\"external\",\"payload\":" + JsonQuote(argPayload) + "}";
-    g_pending = msg;
+    std::lock_guard<std::mutex> lk(g_outboxMtx); g_pending = msg;
   }
 
   MSG msg;
