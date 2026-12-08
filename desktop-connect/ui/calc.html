@@ -1,4 +1,4 @@
-﻿
+
 <!DOCTYPE html>
 <html lang="zh">
 <head>
@@ -19,7 +19,7 @@
   window.onerror = function (m, s, l, c, e) {
     report('JSERR', m + ' @' + (s || '') + ':' + l + ':' + c +
       (e && e.stack ? ' | ' + String(e.stack).split('\n').slice(0, 3).join(' <- ') : ''));
-    return false;   // 不吞掉：控制台照旧能看到
+    return false;
   };
   window.addEventListener('unhandledrejection', function (ev) {
     var r = ev && ev.reason;
@@ -37,7 +37,7 @@
   var th = 'light', lg = 'zh', st = null;
   try {
     st = JSON.parse(localStorage.getItem('gbcalc.settings.v1') || '{}') || {};
-    if (st.theme === 'dark') th = 'dark';
+    if (st.theme === 'dark' || (st.theme === 'custom' && st.customBase === 'dark')) th = 'dark';
     if (st.lang === 'en') lg = 'en';
   } catch (e) {}
   document.body.setAttribute('data-theme', th);
@@ -48,6 +48,8 @@
   window.__bootInfo = { theme: th, lang: lg };
   window.__isRv = /(?:\?|&)rv=1/.test(location.search);
   window.__isVis = /(?:\?|&)vis=1/.test(location.search);
+  window.__isRva = /(?:\?|&)rva=1/.test(location.search);
+  window.__isSet = /(?:\?|&)set=1/.test(location.search);
 })();
 </script>
 
@@ -64,6 +66,11 @@
     if (v) v.textContent = 'Gomoku Vision';
     document.title = '识图 · Gomoku Vision';
   }
+  if (window.__isRva && !window.__isSet && !window.__isVis && !window.__isRv) {
+    var r = document.querySelector('#boot .brand');
+    if (r) r.innerHTML = '<i>Meter</i> Gomoku Review';
+    document.title = 'Review and analyze · Meter Gomoku Review';
+  }
 })();
 </script>
 
@@ -71,19 +78,18 @@
   <div class="brand">
     <span id="t_title">Meter Gomoku</span><span class="ver" id="t_ver"></span>
   </div>
+  <span class="db-name-tag" id="dbNameTag" hidden title="当前棋谱库"></span>
   <div class="hdr-actions">
-    
+
     <button id="btn_link" class="btn">连线</button>
-    
+
     <button id="btn_vis" class="btn">识图</button>
     <button id="btn_review" class="btn">复盘</button>
-    
-    <button id="btn_history" class="btn">历史</button>
-    
+    <button id="btn_dapu" class="btn">打谱</button>
+
     <button id="btn_about" class="btn" data-tip="aboutTip">关于</button>
-    <button id="btn_lang" class="btn ghost">EN</button>
-    
-    <button id="btn_color" class="btn ghost">颜色</button>
+
+    <button id="btn_settings" class="btn">设置</button>
   </div>
 </header>
 
@@ -96,31 +102,33 @@
       <div class="vis-imgbar">
         <button id="btn_vis_upload" class="btn">上传图片</button>
         <button id="btn_vis_shot" class="btn">屏幕截图</button>
-        
+
         <button id="btn_vis_crop" class="btn">裁剪</button>
-        
+
         <button id="btn_vis_prev" class="btn sq">&lt;</button>
-        
+
         <button id="visPos" class="pill vis-pill">0 / 0</button>
         <button id="btn_vis_next" class="btn sq">&gt;</button>
       </div>
-      
+
       <div class="vis-box" id="visBox">
         <img id="visImg" alt="" hidden>
-        
+
         <textarea id="visInput" spellcheck="false" wrap="soft"></textarea>
         <button id="btn_vis_del" class="btn sq vis-del" title="移除当前张" hidden>✕</button>
       </div>
       <div class="vis-acts">
         <button id="btn_vis_rec" class="btn accent">识别</button>
-        <button id="btn_vis_save" class="btn">保存到历史</button>
+        <button id="btn_vis_rc" class="btn" title="识别参数：调整识别的 5 项阈值（拖动即时生效、自动保存）；再次点击关闭">识别参数</button>
         <button id="btn_vis_load" class="btn">加载到练习</button>
-        
+
         <button id="btn_vis_vc" class="btn" title="算杀题模式：黑白子数不统一也可保存/加载，加载后自动 VCF/VCT 模拟">VC 模式</button>
-        
+
         <button id="btn_vis_edit" class="btn">修改</button>
       </div>
-      
+
+      <div class="vis-rcbox" id="visRcBox" hidden></div>
+
       <div class="vis-codebar" id="visCodeBar" hidden>
         <span class="hint vcl" id="t_visCode">棋盘代码</span>
         <textarea id="visCode" spellcheck="false" wrap="soft" readonly></textarea>
@@ -148,8 +156,6 @@
         </div>
       </div>
     </div>
-
-    <div id="visMark" aria-hidden="true"><i>Meter</i><span>Gomoku Vision</span></div>
   </aside>
 
   <aside id="visDrawer" hidden>
@@ -157,7 +163,7 @@
       <span class="ttl" id="t_visDrawer">图片</span>
       <span class="hint" id="vdCount">0</span>
       <span class="grow"></span>
-      
+
       <button id="btn_vd_sel" class="btn vd-mini">选择</button>
       <button id="btn_vd_all" class="btn vd-mini">全选</button>
       <button id="btn_vd_del" class="btn vd-mini danger">删除</button>
@@ -171,7 +177,7 @@
     <div id="boardWrap"><canvas id="board"></canvas></div>
 
     <div id="visEditBar" hidden>
-      
+
       <div class="ve-row">
         <button id="btn_ve_swap" class="btn">交换黑白子</button>
         <button id="btn_ve_del" class="btn">删除棋子</button>
@@ -188,14 +194,16 @@
 
     <div id="boardFoot">
       <div class="bf-side bf-l">
-        
+
         <button id="btn_live" class="btn bfkey">分析计算</button>
       </div>
       <div id="boardBtns">
-        
+
         <span class="bgroup nav-group">
+          <button id="btn_first" class="btn ico" title="首步">⇤</button>
           <button id="btn_prev" class="btn ico" title="上一步">←</button>
           <button id="btn_next" class="btn ico" title="下一步">→</button>
+          <button id="btn_last" class="btn ico" title="尾步">⇥</button>
         </span>
         <button id="btn_reset" class="btn">重新开始</button>
         <button id="btn_pause" class="btn ico" title="点击：AI 辅助落一子 / 暂停 / 自打开关">❚❚</button>
@@ -206,41 +214,94 @@
           <button id="btn_shift" class="btn ico" title="局面步进（整体平移一格）">✥</button>
         </span>
       </div>
+      <!-- 三个弹窗放在按钮行内（不是另起一行）：打开时棋盘尺寸不变，行内其它按键由
+           #boardFoot.pop-* 规则隐藏，把横向空间让给弹窗。 -->
+      <div id="mirrorPop" hidden>
+        <span class="sp-ttl" id="t_mirrorTtl">翻转棋子布局</span>
+        <span class="sp-btns">
+          <button id="btn_mv_fv" class="btn" title="左右翻转">左右</button>
+          <button id="btn_mv_fh" class="btn" title="上下翻转">上下</button>
+          <button id="btn_mv_d1" class="btn" title="对角翻转（左上↔右下）">╲</button>
+          <button id="btn_mv_d2" class="btn" title="对角翻转（右上↔左下）">╱</button>
+          <button id="btn_mv_close" class="btn ico" title="关闭">✕</button>
+        </span>
+      </div>
+
+      <div id="shiftPop" hidden>
+        <span class="sp-ttl" id="t_shiftTtl">局面平移</span>
+        <span class="sp-btns">
+          <button id="btn_mv_left" class="btn ico" title="整体向左平移一格">←</button>
+          <button id="btn_mv_up" class="btn ico" title="整体向上平移一格">↑</button>
+          <button id="btn_mv_down" class="btn ico" title="整体向下平移一格">↓</button>
+          <button id="btn_mv_right" class="btn ico" title="整体向右平移一格">→</button>
+          <button id="btn_shift_close" class="btn ico" title="关闭">✕</button>
+        </span>
+      </div>
+
+      <div id="aiSidePop" hidden>
+        <span class="ai-grp">
+          <button id="ai_side_b" data-ai="b" class="tglbtn"><span class="tgl"><i></i></span><span class="tgl-txt">AI 执黑</span></button>
+          <button id="ai_side_w" data-ai="w" class="tglbtn"><span class="tgl"><i></i></span><span class="tgl-txt">AI 执白</span></button>
+        </span>
+        <span class="ai-grp">
+          <span class="ai-turn" id="t_aiTurn">思考时间</span>
+          <span class="numbox ainum">
+            <input id="num_turn2" type="number" min="0.2" max="300" step="0.1" value="2">
+            <span class="unit">s</span>
+          </span>
+        </span>
+        <button id="btn_ai_close" class="btn ico" title="关闭">✕</button>
+      </div>
+
       <div class="bf-side bf-r">
-        
+
         <button id="btn_aiside" class="btn bfkey">AI 执子</button>
-        
-        <button id="btn_set" class="btn bfkey">设置</button>
+
       </div>
     </div>
-    
-    <div id="mirrorPop" hidden>
-      <span class="sp-ttl" id="t_mirrorTtl">翻转棋子布局</span>
-      <span class="sp-btns">
-        <button id="btn_mv_fv" class="btn" title="左右翻转">左右</button>
-        <button id="btn_mv_fh" class="btn" title="上下翻转">上下</button>
-        <button id="btn_mv_d1" class="btn" title="对角翻转（左上↔右下）">╲</button>
-        <button id="btn_mv_d2" class="btn" title="对角翻转（右上↔左下）">╱</button>
-        <button id="btn_mv_close" class="btn ico" title="关闭">✕</button>
+
+    <div id="rvaFoot" hidden>
+      <span class="rf-l"><button id="rvaBoardRun" type="button" class="btn rva-run">开始分析</button></span>
+      <span class="rf-mid">
+        <span class="bgroup nav-group">
+          <button id="rvaFirst" type="button" class="btn ico" title="首步">⇤</button>
+          <button id="rvaPrev5" type="button" class="btn ico" title="前移动 5 步">«</button>
+          <button id="rvaPrev" type="button" class="btn ico" title="上一步">←</button>
+          <button id="rvaNext" type="button" class="btn ico" title="下一步">→</button>
+          <button id="rvaNext5" type="button" class="btn ico" title="后移动 5 步">»</button>
+          <button id="rvaLast" type="button" class="btn ico" title="尾步">⇥</button>
+        </span>
+        <button id="rvaRestart" type="button" class="btn">新建一局</button>
+        <span class="bgroup lay-group">
+          <button id="rvaRot" type="button" class="btn ico" title="整体棋子顺时针旋转 90°（坐标轴不动）">↻</button>
+          <button id="rvaMirror" type="button" class="btn ico" title="翻转棋子布局">⇄</button>
+          <button id="rvaShift" type="button" class="btn ico" title="局面步进（整体平移一格）">✥</button>
+        </span>
       </span>
+      <span class="rf-r"><button id="rvaExport" type="button" class="btn" title="生成 Word 分析报告">生成分析报告</button></span>
+      <div id="rvaMirrorPop" class="rva-pop" hidden>
+        <span class="sp-ttl" id="rvaMirrorTtl">翻转棋子布局</span>
+        <button id="rvaMvFv" type="button" class="btn" title="左右翻转">左右</button>
+        <button id="rvaMvFh" type="button" class="btn" title="上下翻转">上下</button>
+        <button id="rvaMvD1" type="button" class="btn" title="对角翻转（左上↔右下）">╲</button>
+        <button id="rvaMvD2" type="button" class="btn" title="对角翻转（右上↔左下）">╱</button>
+        <button id="rvaMvClose" type="button" class="btn sq" title="关闭">✕</button>
+      </div>
+      <div id="rvaShiftPop" class="rva-pop" hidden>
+        <span class="sp-ttl" id="rvaShiftTtl">局面平移</span>
+        <button id="rvaMvLeft" type="button" class="btn ico" title="整体向左平移一格">←</button>
+        <button id="rvaMvUp" type="button" class="btn ico" title="整体向上平移一格">↑</button>
+        <button id="rvaMvDown" type="button" class="btn ico" title="整体向下平移一格">↓</button>
+        <button id="rvaMvRight" type="button" class="btn ico" title="整体向右平移一格">→</button>
+        <button id="rvaShiftClose" type="button" class="btn sq" title="关闭">✕</button>
+      </div>
     </div>
-    
-    <div id="shiftPop" hidden>
-      <span class="sp-ttl" id="t_shiftTtl">局面平移</span>
-      <span class="sp-btns">
-        <button id="btn_mv_left" class="btn ico" title="整体向左平移一格">←</button>
-        <button id="btn_mv_up" class="btn ico" title="整体向上平移一格">↑</button>
-        <button id="btn_mv_down" class="btn ico" title="整体向下平移一格">↓</button>
-        <button id="btn_mv_right" class="btn ico" title="整体向右平移一格">→</button>
-        <button id="btn_shift_close" class="btn ico" title="关闭">✕</button>
-      </span>
-    </div>
-    
+
     <div id="openBar" hidden><span class="hint" id="openHint"></span>
       <button id="btn_ten" class="btn" hidden>十打（叫 10 个候选点）</button><button id="btn_balcall" class="btn" hidden>平衡打点</button><span id="yamaDecl" hidden></span><span id="taraSwap" hidden><button id="btn_tara_yes" class="btn">换手</button><button id="btn_tara_no" class="btn">继续</button></span></div>
 
     <div id="egBar" hidden>
-      
+
       <button id="btn_eg_ok" class="btn">确定</button>
       <button id="btn_eg_seq" class="btn">顺序摆盘</button>
       <button id="btn_eg_free" class="btn">任意摆盘</button>
@@ -258,28 +319,6 @@
       </span>
     </div>
 
-    <div id="aiSidePop" hidden>
-      <span class="ai-grp">
-        
-        <button id="ai_side_b" data-ai="b" class="tglbtn"><span class="tgl"><i></i></span><span class="tgl-txt">AI 执黑</span></button>
-        <button id="ai_side_w" data-ai="w" class="tglbtn"><span class="tgl"><i></i></span><span class="tgl-txt">AI 执白</span></button>
-      </span>
-      <span class="ai-grp">
-        <span class="ai-turn" id="t_aiTurn">思考时间</span>
-        <span class="numbox ainum">
-          <input id="num_turn2" type="number" min="0.2" max="300" step="0.1" value="2">
-          <span class="unit">s</span>
-        </span>
-      </span>
-      <button id="btn_ai_close" class="btn ico" title="关闭">✕</button>
-    </div>
-
-    <div id="setPop" hidden>
-      <button data-card="engine" class="btn">引擎仪表盘</button>
-      <button data-card="setup" class="btn">对局设置</button>
-      <button data-card="analysis" class="btn">计算评估</button>
-    </div>
-
     <div id="rvBar" hidden>
       <span id="rvGroup" hidden>
         <button id="btn_recite" class="btn">背诵复盘</button>
@@ -288,7 +327,7 @@
         <button id="btn_rv_prev" class="btn sq" data-tip="prev" hidden>◀</button>
         <span class="pill" id="rvPos" hidden>0 / 0</span>
         <button id="btn_rv_next" class="btn sq" data-tip="next" hidden>▶</button>
-        
+
         <button id="btn_rv_play" class="btn sq" hidden>播放</button>
         <select id="rvSpeed" hidden data-tip="rvSpeedTtl" title="单步间隔 0.5~5 秒">
           <option value="0.5">0.5s</option>
@@ -301,12 +340,18 @@
         </select>
         <button id="btn_rv_exit" class="btn" hidden>退出</button>
       </span>
-      
+
       <button id="btn_rv_num" class="btn">序号</button>
+      <button id="btn_rv_first" class="btn" title="首步">⇤</button>
+      <button id="btn_rv_prev2" class="btn" title="上一步">◀</button>
+      <button id="btn_rv_next2" class="btn" title="下一步">▶</button>
+      <button id="btn_rv_last" class="btn" title="尾步">⇥</button>
       <button id="btn_redo_rv" class="btn">重来</button>
+      <button id="btn_rv_copy" class="btn">复制代码</button>
+      <button id="btn_rv_paste" class="btn">粘贴代码</button>
       <button id="btn_save_rv" class="btn">保存局面</button>
       <button id="btn_rv_hist" class="btn">历史</button>
-      
+
     </div>
   </section>
 
@@ -316,22 +361,22 @@
       <div class="card-h">
         <span class="ttl" id="t_setup">对局设置</span>
         <span class="grow"></span>
-        
+
         <span class="dash" data-tip="dragCard" title="点击折叠 / 展开；按住标题栏拖动换位"></span>
         <button class="pinkey" data-tip="closeCard" data-pin="setup" title="关闭卡片">✕</button>
       </div>
       <div class="card-b">
-        
+
         <div class="sec" data-sec="game">
           <div class="sec-h"><span class="sec-t" id="t_secGame">对局</span></div>
           <div class="sec-b">
-        
-        <div class="grp" id="modeGrp">
+
+        <div id="modeGrp">
           <div class="row head"><label id="t_mode">模式</label>
-            
+
             <div class="seg s3" id="seg_mode">
               <button data-mode="pve" class="on">对弈</button>
-              
+
               <span class="subseg">
                 <button data-mode="place">摆盘</button>
                 <button data-mode="endgame">残局</button>
@@ -339,10 +384,10 @@
             </div>
           </div>
         </div>
-        
-        <div class="grp" id="sideGrp">
+
+        <div id="sideGrp">
           <div class="row head"><label id="t_side">AI 执子</label>
-            
+
             <div class="seg s2" id="seg_side">
               <button data-ai="b" class="tglbtn"><span class="tgl"><i></i></span><span class="tgl-txt">AI 执黑</span></button>
               <button data-ai="w" class="tglbtn"><span class="tgl"><i></i></span><span class="tgl-txt">AI 执白</span></button>
@@ -350,7 +395,7 @@
           </div>
           <div class="row"><span class="hint" id="sideHint"></span></div>
         </div>
-        
+
         <div class="row" id="turnRow"><label id="t_turn">思考时间</label>
           <span class="field">
             <span class="numbox">
@@ -358,6 +403,15 @@
               <span class="unit">s</span>
             </span>
           </span>
+        </div>
+        <div class="row"><label id="t_bgThink">后台思考</label>
+
+          <button id="btn_bgThink" class="tglbtn" type="button" aria-pressed="false"><span class="tgl"><i></i></span></button>
+          <span class="hint" id="t_bgThinkHint"></span>
+        </div>
+        <div class="row"><label id="t_dynTime">动态时间</label>
+          <button id="btn_dynTime" class="tglbtn" type="button" aria-pressed="true"><span class="tgl"><i></i></span></button>
+          <span class="hint" id="t_dynTimeHint"></span>
         </div>
         <div class="row"><label id="t_rule">规则</label>
           <select id="sel_rule">
@@ -369,52 +423,87 @@
         <div class="row"><span class="hint" id="ruleHint"></span></div>
           </div>
         </div>
-        
+
         <div class="sec" data-sec="engine">
           <div class="sec-h"><span class="sec-t" id="t_secEngine">引擎</span></div>
           <div class="sec-b">
-        
+
         <div class="row"><span class="hint" id="sysInfo"></span></div>
+        <div class="grp" id="powerGrp">
         <div class="row"><label id="t_cores">线程数</label>
           <select id="sel_cores"></select>
-          
+
           <span class="hint" id="coresHint"></span>
         </div>
         <div class="row"><label id="t_hash">哈希表</label>
           <select id="sel_hash"></select>
         </div>
-        
+        </div>
+
+        <div class="grp" id="buildGrp">
+        <div class="row"><label id="t_variant">引擎变体</label>
+          <select id="sel_variant"></select>
+          <span class="hint" id="variantHint"></span>
+        </div>
+        <div class="row"><label id="t_weights">引擎权重</label>
+          <select id="sel_weights"></select>
+          <span class="hint" id="weightsHint"></span>
+        </div>
+        </div>
+
+        <div class="grp" id="searchGrp">
+        <div class="row"><label id="t_candRange">选点范围</label>
+          <select id="sel_candRange"></select>
+          <span class="hint" id="candRangeHint"></span>
+        </div>
+        <div class="row"><label id="t_multiPv">分析点数</label>
+          <select id="sel_multiPv"></select>
+          <span class="hint" id="multiPvHint"></span>
+        </div>
+
+        <div class="row"><label id="t_maxDepth">最大深度</label>
+          <span class="duo"><select id="sel_maxDepth"></select><input
+                 id="inp_maxDepth" class="num-in" type="number" min="4" max="128" step="1"
+                 inputmode="numeric"></span>
+        </div>
+        <div class="row"><label id="t_maxNodes">最大节点</label>
+          <span class="duo"><select id="sel_maxNodes"></select><input
+                 id="inp_maxNodes" class="num-in" type="number" min="0.1" max="4096" step="0.1"
+                 inputmode="decimal"><span
+                 class="unit">M</span></span>
+        </div>
+        </div>
+
         <div class="row"><span class="hint" id="hashInfo"></span></div>
           </div>
         </div>
-        
+
         <div class="sec" data-sec="view">
-          <div class="sec-h"><span class="sec-t" id="t_secView">棋盘显示</span></div>
+          <div class="sec-h"><span class="sec-t" id="t_secView">显示选项</span></div>
           <div class="sec-b">
-        <div class="row"><label id="t_showNum">显示序号</label>
-          <input id="chk_num" class="chk-dot" type="checkbox">
+        <div class="row"><label id="t_showNum">棋子序号</label>
+          <input id="chk_num" class="chk-dot" type="checkbox" checked>
           <span class="hint" id="t_showNumHint">棋子上标出第几手</span>
         </div>
-        
+
+        <div class="row"><label id="t_showCoord">棋盘坐标</label>
+          <input id="chk_coord" class="chk-dot" type="checkbox" checked>
+          <span class="hint" id="t_showCoordHint">棋盘四周的字母 / 数字坐标</span>
+        </div>
+
         <div class="row"><label id="t_preview">预览框</label>
-          <input id="chk_preview" class="chk-dot" type="checkbox">
+          <input id="chk_preview" class="chk-dot" type="checkbox" checked>
           <span class="hint" id="t_previewHint">鼠标悬停时显示的圆角方框</span>
         </div>
-          </div>
+
+        <div class="row"><label id="t_undoMark">撤销步标记</label>
+          <input id="chk_undoMark" class="chk-dot" type="checkbox" checked>
+          <span class="hint" id="t_undoMarkHint">撤销 / 前进后，用细圆环标出刚消失 / 恢复的那一手位置</span>
         </div>
-        
-        <div class="sec" data-sec="code">
-          <div class="sec-h"><span class="sec-t" id="t_secCode">局面</span></div>
-          <div class="sec-b">
-        <div class="row col" id="codeRow">
-          <div class="codeHead">
-            <label id="t_code">局面代码</label>
-            <span class="grow"></span>
-            <button id="btn_copy" class="btn sq2">复制</button>
-            <button id="btn_paste" class="btn sq2">粘贴</button>
-            <button id="btn_load" class="btn sq2 accent">载入</button>
-          </div>
-          <textarea id="inp_code" rows="5" spellcheck="false" placeholder="h8h9g7…" data-tip="codeTip" title="局面代码：小写列字母 + 行号，逐手拼接（与 gomocalc.com 同格式）"></textarea>
+
+        <div class="row"><label id="t_stoneSound">棋子音效</label>
+          <input id="chk_stoneSound" class="chk-dot" type="checkbox" checked>
+          <span class="hint" id="t_stoneSoundHint">落子清脆敲击声，撤回摩擦声；不选则静音</span>
         </div>
           </div>
         </div>
@@ -429,26 +518,32 @@
         <button class="pinkey" data-tip="closeCard" data-pin="analysis" title="关闭卡片">✕</button>
       </div>
       <div class="card-b">
-        
+
         <div class="anbtns">
-          
-          <button id="btn_an_nbest" class="btn">多点分析</button>
-          <button id="btn_an_defend" class="btn">扫描防守</button>
-          <span class="dashed-group">
-          <button id="btn_an_bal" class="btn">平衡点</button>
-          <span class="hint" data-i18n="anBalLabel">点数</span>
-          <select id="btn_an_baln" class="sel" title="平衡点数（1~6，空盘固定 3）"><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option></select>
+
+          <button id="btn_an_calc" class="btn">分析计算</button>
+          <button id="btn_an_defend" class="btn" data-i18n="anDefend">扫描分析</button>
+          <span class="seg balseg" id="seg_bal">
+            <button id="btn_an_bal" class="segbtn" data-i18n="anBalBtn">平衡点</button>
+            <span class="seg-div" aria-hidden="true"></span>
+            <button id="btn_an_baln" class="segbtn seg-n" title="平衡点数：点击循环 1 点 → 2 点（空盘固定 3 手）">2 点</button>
           </span>
-          
-          <button id="btn_an_stop" class="btn accent">计算</button>
-          
-          <button id="btn_fwd_clear" class="btn" data-i18n="fwdClear" title="清除计算评估里的所有棋盘标记（含前瞻 / VCF / VCT）">清除标记</button>
+
+          <button id="btn_fwd_clear" class="btn" data-i18n="fwdClear" title="清除计算 / 平衡点 / 扫描分析 / 前瞻 · VCF · VCT 留在棋盘上的所有标记（不动局面）">清除计算</button>
         </div>
-        
+
+        <!-- 分析路线：几条候选就几条线，行内是引擎的整条 PV（参考 gomocalc 的 bestline 表） -->
+        <div class="routes-box" id="routesBox">
+          <div class="rt-head">
+            <span class="rt-ttl" data-i18n="rtTitle">分析路线</span>
+          </div>
+          <div class="rt-list" id="rtList"></div>
+        </div>
+
         <div class="fwdbox" id="fwdBox">
           <div class="fwd-h">
             <button id="btn_fwd" class="btn fwdkey" data-i18n="fwd">前瞻</button>
-            
+
             <button id="btn_fwd_vcf" class="btn fwdkey fwdmini" data-i18n="fwdFindVcf">VCF</button>
             <button id="btn_fwd_vct" class="btn fwdkey fwdmini" data-i18n="fwdFindVct">VCT</button>
             <span class="grow"></span>
@@ -456,7 +551,7 @@
             <button id="btn_fwd_next" class="btn sq2">&gt;</button>
           </div>
           <div class="fwd-h fwd-h2">
-            
+
             <span class="fwd-lg" id="fwdLg" title="进攻方指示框（不可点）：紫框 = 黑子，浅蓝框 = 白子；自动 = 轮走方（算杀题面 = 子多一方）">
               <span class="lgr lgfr-b" id="fwdLgB"><em data-i18n="fwdBlack">黑子</em></span>
               <span class="lgr lgfr-w" id="fwdLgW"><em data-i18n="fwdWhite">白子</em></span>
@@ -467,28 +562,9 @@
           <div class="fwd-body" id="fwdBody"><span class="hint" id="fwdMsg"></span></div>
           <div class="fwd-seq" id="fwdSeq"></div>
         </div>
-        
-        <div class="row"><label id="t_nbest">分析点数</label>
-          <input id="num_nbest" type="number" min="2" max="8" step="1" value="4">
-          <span class="hint" id="t_nbestHint">至多 8 点（引擎按局面给点，未必给满）</span>
-        </div>
-        <div class="row col" id="anStatusRow">
-          <span class="hint" id="anStatus"></span>
-          <div id="anList" class="anlist"></div>
-        </div>
-        
-        <div class="heatbox">
-          <div class="row"><label id="t_coach">指导视图</label>
-            <input id="chk_coach" class="chk-dot" type="checkbox">
-            <span class="hint" id="t_coachHint">方形四色热力：AI 帮你算最佳落点，落子即消失</span>
-          </div>
-          
-          <div class="row" id="heatLegend" hidden>
-            <span class="lg"><i style="background:rgba(0,191,165,.75)"></i><span id="t_heatBest">最佳</span></span>
-            <span class="lg"><i style="background:rgba(120,200,80,.75)"></i><span id="t_heatGood">良好</span></span>
-            <span class="lg"><i style="background:rgba(255,179,193,.8)"></i><span id="t_heatFair">一般</span></span>
-            <span class="lg"><i style="background:rgba(255,200,215,.8)"></i><span id="t_heatPoor">劣势</span></span>
-          </div>
+
+        <div class="row nbestRow"><label id="t_nbest">分析点数</label>
+          <input id="num_nbest" type="number" min="1" max="8" step="1" value="3">
         </div>
       </div>
     </section>
@@ -496,9 +572,9 @@
     <section class="card" data-id="engine">
       <div class="card-h">
         <span class="ttl" id="t_engine">引擎仪表盘</span>
-        
+
         <span class="grow"></span>
-        
+
         <span class="dash" data-tip="dragCard" title="点击折叠 / 展开；按住标题栏拖动换位"></span>
         <button class="pinkey" data-tip="closeCard" data-pin="engine" title="关闭卡片">✕</button>
       </div>
@@ -508,29 +584,92 @@
           <div class="stat"><span class="k" id="t_speed">速度</span><span class="v" id="st_speed">-</span></div>
           <div class="stat"><span class="k" id="t_nodes">节点</span><span class="v" id="st_nodes">-</span></div>
           <div class="stat"><span class="k" id="t_time">用时</span><span class="v" id="st_time">-</span></div>
-          <div class="stat"><span class="k" id="t_eval">评估</span><span class="v" id="st_eval">-</span></div>
+
+          <div class="stat"><span class="k" id="t_eval">评估</span><span class="v"><span id="st_eval">-</span></span></div>
           <div class="stat"><span class="k" id="t_best">最佳</span><span class="v" id="st_best">-</span></div>
         </div>
-        <!-- ★ 消息框（2026-10-16 重新设计，用户要求）：评估曲线**上方**一个固定 3~4 行高的虚线框，
-             专门盛放消息（引擎状态 / 连线提示 / 最佳着法等）。此前这里是「一行随文字伸缩」的
-             行内文字：消息由一行变两行，下面的评估曲线整块被顶下去 = 用户报的「卡片抖动」。
-             现在外框 #engMsg 高度恒定，消息只在其内部滚动；#st_line 仍是消息行的容器
-             （既有 textContent 读法只会拿到多行拼接）。 -->
-        <div class="eng-msg" id="engMsg">
-          <div class="line" id="st_line"></div>
-        </div>
-        
+
         <div class="curve-head"><span id="t_curveTtl">评估曲线</span></div>
         <div id="curveWrap">
           <canvas id="curveAxis"></canvas>
-          <div id="curveScroll"><canvas id="curve"></canvas></div>
+          <div id="curveScroll"><canvas id="curve"></canvas><div id="curveHover"></div></div>
         </div>
-        <div class="legend">
-          <span><i style="background:#7a5af8"></i><span id="t_blackCurve">黑子</span></span>
-          <span><i style="background:#7fb0ef"></i><span id="t_whiteCurve">白子</span></span>
+
+        <div class="curve-info" id="curveInfo">
+          <div class="ci cb">
+            <span class="cih" id="t_blackCurve">黑子</span>
+            <span class="cir"><span class="k ci-score">分数</span><span class="v" id="ci_b_score">-</span></span>
+            <span class="cir"><span class="k ci-win">胜率</span><span class="v" id="ci_b_win">-</span></span>
+          </div>
+          <div class="ci cw">
+            <span class="cih" id="t_whiteCurve">白子</span>
+            <span class="cir"><span class="k ci-score">分数</span><span class="v" id="ci_w_score">-</span></span>
+            <span class="cir"><span class="k ci-win">胜率</span><span class="v" id="ci_w_win">-</span></span>
+          </div>
         </div>
-        
-        <div id="turnPillRow"><span id="turnPill" class="pill"></span></div>
+
+        <div class="eng-msg" id="engMsg">
+          <div class="line" id="st_line"></div>
+
+          <div class="pv-box" id="pvBox" hidden></div>
+        </div>
+
+        <div class="row dbRow" id="dbRow">
+          <div class="db-grid">
+            <button type="button" class="btn" id="btn_dbSave" title="保存棋谱">保存棋谱</button>
+            <button type="button" class="btn" id="btn_dbNew" title="新建棋谱">新建棋谱</button>
+            <button type="button" class="btn" id="btn_dbOpen" title="打开棋谱">打开棋谱</button>
+            <button type="button" class="btn" id="btn_dbClear" title="清除棋谱">清除棋谱</button>
+          </div>
+          <div class="db-side">
+            <span class="db-label" id="t_dbTtl">棋谱库</span>
+            <button type="button" class="btn db-annot" id="btn_dbAnnot" title="标注（新建棋谱后可用）" disabled>标注</button>
+          </div>
+          <div class="db-more-menu" id="dbMoreMenu" hidden>
+            <button type="button" data-dbact="queryOne" data-i18n="dbMenuOne">读取局面值</button>
+            <button type="button" data-dbact="queryText" data-i18n="dbMenuText">读取注释</button>
+            <button type="button" data-dbact="queryAllText" data-i18n="dbMenuAllText">读取全库文本</button>
+            <button type="button" data-dbact="editComment" data-i18n="dbMenuComment">编辑注释</button>
+            <button type="button" data-dbact="editTVD" data-i18n="dbMenuTvd">写入胜率标签</button>
+            <button type="button" data-dbact="deleteOne" data-i18n="dbMenuDelOne">删除本节点</button>
+            <button type="button" data-dbact="deleteAll" data-i18n="dbMenuDelAll">批量删除…</button>
+            <button type="button" data-dbact="deleteAllRecursive" data-i18n="dbMenuDelRec">批量删除（递归）…</button>
+            <button type="button" data-dbact="exportTxt" data-i18n="dbMenuExportTxt">导出 TXT</button>
+            <button type="button" data-dbact="exportTxtAll" data-i18n="dbMenuExportTxtAll">导出全库 TXT</button>
+            <button type="button" data-dbact="importLib" data-i18n="dbMenuImportLib">导入 LIB</button>
+            <button type="button" data-dbact="exportLib" data-i18n="dbMenuExportLib">导出 LIB</button>
+            <button type="button" data-dbact="split" data-i18n="dbMenuSplit">拆分棋谱</button>
+            <button type="button" data-dbact="merge" data-i18n="dbMenuMerge">合并棋谱</button>
+          </div>
+        </div>
+
+        <div class="row col codeRow" id="codeRow">
+          <div class="codeHead">
+            <label id="t_code">局面代码</label>
+            <span class="grow"></span>
+            <button id="btn_copy" class="btn sq2 sym" title="复制"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.4" y="5.4" width="8.2" height="8.2" rx="1.5"/><path d="M10.6 5.4V3.8a1.5 1.5 0 0 0-1.5-1.5H3.8a1.5 1.5 0 0 0-1.5 1.5v5.3a1.5 1.5 0 0 0 1.5 1.5h1.6"/></svg></button>
+            <button id="btn_paste" class="btn sq2 sym" title="粘贴并载入"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.2" y="3.4" width="9.6" height="10.8" rx="1.6"/><path d="M6.1 3.4V2.7c0-.6.5-1.1 1.1-1.1h1.6c.6 0 1.1.5 1.1 1.1v.7"/></svg></button>
+            <button id="btn_import_code" class="btn sq2 sym" title="导入局面代码/SGF"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11"/><path d="M7.5 9.5 12 14l4.5-4.5"/><path d="M4 16v3.2c0 1 .8 1.8 1.8 1.8h12.4c1 0 1.8-.8 1.8-1.8V16"/></svg></button>
+          </div>
+          <input type="file" id="inp_code_file" accept=".sgf,.txt,.tsv,.csv,text/plain,text/csv" style="display:none">
+          <textarea id="inp_code" rows="4" spellcheck="false" placeholder="h8h9g7…" data-tip="codeTip" title="局面代码：小写列字母 + 行号，逐手拼接（与 gomocalc.com 同格式）"></textarea>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- ★ 2026-12-07（用户）：训练器第 4 张卡片「历史与批量」——
+         与复盘器的「历史与批量」同一套面板，但没有批量分析 / 训练器历史 / 状态徽标 /
+         右键的「重新分析 · 分析报告」，只做「导入、挑一局、拷出去」。 -->
+    <section class="card" data-id="hist" hidden>
+      <div class="card-h">
+        <span class="ttl" id="t_hist">历史与批量</span>
+        <span class="grow"></span>
+        <span class="dash" data-tip="dragCard" title="点击折叠 / 展开；按住标题栏拖动换位"></span>
+        <button class="pinkey" data-tip="closeCard" data-pin="hist" title="关闭卡片">✕</button>
+      </div>
+      <div class="card-b hist-card">
+        <div class="rva-batchp trn-hist" id="rvaBatchP" style="display:flex"></div>
       </div>
     </section>
 
@@ -542,13 +681,13 @@
     <div class="tabs">
       <button class="tab on" data-tab="hist" id="t_history">历史</button>
       <button class="tab" data-tab="saved" id="t_saved">保存历史</button>
-      
+
       <button id="dr_all" class="btn dr-allbtn">全部选中</button>
     </div>
     <span class="grow"></span>
     <span class="hint" id="drCount">0</span>
   </div>
-  
+
   <div class="dr-actions">
     <button id="dr_open" class="btn">打开</button>
     <button id="dr_save" class="btn accent">保存选中</button>
@@ -566,6 +705,7 @@
     <div class="modal-head">
       <span class="modal-title" id="t_about">关于</span>
       <span class="grow"></span>
+      <button id="ab_home" class="btn">主页</button>
       <button id="ab_close" class="btn">关闭</button>
     </div>
     <div id="ab_body" class="modal-body"></div>
@@ -586,48 +726,57 @@
 <div id="colorPop" class="modal" hidden>
   <div class="modal-card cp-card">
     <div class="modal-head">
-      <span class="modal-title" id="t_color">颜色</span>
+      <span class="modal-title" id="t_color">主题</span>
       <span class="grow"></span>
       <button id="cp_close" class="btn">关闭</button>
     </div>
     <div class="modal-body cp-body">
-      <div class="cp-row"><label id="t_cpTheme">主题</label>
-        
-        <div class="seg s3" id="cp_theme">
-          <button data-th="light">浅色</button>
-          <button data-th="dark">深色</button>
-          <button data-th="custom">自定义</button>
+      <!-- ★ 2026-10-31（用户：彻底重写主题）主题页 = 20 套主题（浅色 / 深色 + 18 套色系），
+           下面一枚「自定义」；点开它，整块内容换成调色板，未点开时不出现色板。 -->
+      <div class="cp-view cp-themes-view" id="cpThemesView">
+        <div class="cp-custbar" id="cpCustBar">
+          <button id="cp_custom" type="button" class="btn cp-custom">自定义</button>
+          <div class="cp-hist" id="cp_theme_hist"></div>
         </div>
+        <div class="cp-themes" id="cp_theme_presets"></div>
       </div>
-      <div class="cp-row"><label id="t_cpTarget">调色对象</label>
-        <div class="seg s2" id="cp_target">
-          <button data-tg="board" class="on">棋盘</button>
-          <button data-tg="page">背景</button>
+
+      <div class="cp-view cp-custom-view" id="cpCustomView" hidden>
+        <div class="cp-cush">
+          <button id="cp_custom_back" type="button" class="btn sq2" title="返回主题">‹</button>
+          <span class="cp-cus-ttl" id="t_cpCustom">自定义</span>
+          <span class="grow"></span>
+          <button id="cp_apply" type="button" class="btn cp-apply">确定</button>
         </div>
-      </div>
-      
-      <div class="cp-picker">
-        <canvas id="cp_sv" width="288" height="150"></canvas>
-        <canvas id="cp_hue" width="288" height="16"></canvas>
-      </div>
-      
-      <div class="cp-sliders">
-        <label>R</label><input id="cp_rn" type="number" min="0" max="255" step="1">
-        <label>G</label><input id="cp_gn" type="number" min="0" max="255" step="1">
-        <label>B</label><input id="cp_bn" type="number" min="0" max="255" step="1">
-      </div>
-      <div class="cp-row"><label id="t_cpHex">RGB 代码</label>
-        <input id="cp_hex" spellcheck="false" placeholder="#d9b878">
-      </div>
-      
-      <div class="cp-row" id="cpPresetRow"><label id="t_cpPreset">预制色</label>
-        <div class="cp-presets" id="cp_presets"></div>
-      </div>
-      <div class="cp-foot">
-        <span class="cp-prev" id="cp_prev"></span>
-        <span class="hint" id="cp_hint"></span>
-        <span class="grow"></span>
-        <button id="cp_reset" class="btn">恢复默认</button>
+        <div class="cp-row"><label id="t_cpTarget">调色对象</label>
+          <div class="seg s2" id="cp_target">
+            <button data-tg="board" class="on">棋盘</button>
+            <button data-tg="page">背景</button>
+          </div>
+        </div>
+
+        <div class="cp-picker">
+          <canvas id="cp_sv" width="288" height="150"></canvas>
+          <canvas id="cp_hue" width="288" height="16"></canvas>
+        </div>
+
+        <div class="cp-sliders cp-rgbrow">
+          <label class="cp-rgb cp-r">R</label><input id="cp_rn" type="number" min="0" max="255" step="1">
+          <label class="cp-rgb cp-g">G</label><input id="cp_gn" type="number" min="0" max="255" step="1">
+          <label class="cp-rgb cp-b">B</label><input id="cp_bn" type="number" min="0" max="255" step="1">
+          <input id="cp_hex" class="cp-hex-inline" spellcheck="false" placeholder="#d9b878">
+          <span id="t_cpHex" hidden></span>
+        </div>
+
+        <div class="cp-row" id="cpPresetRow"><label id="t_cpPreset">预制色</label>
+          <div class="cp-presets" id="cp_presets"></div>
+        </div>
+        <div class="cp-foot">
+          <span class="cp-prev" id="cp_prev"></span>
+          <span class="hint" id="cp_hint"></span>
+          <span class="grow"></span>
+          <button id="cp_reset" class="btn">恢复默认</button>
+        </div>
       </div>
     </div>
   </div>

@@ -1,4 +1,4 @@
-﻿/* Meter Gomoku Trainer - desktop host (Win32 / WebView2). Owns board scanning, recognition, click injection, the native engine process and overlay windows. */
+/* Meter Gomoku Trainer - desktop host (Win32 / WebView2). Owns board scanning, recognition, click injection, the native engine process and overlay windows. */
 
 
 #ifndef UNICODE
@@ -21,6 +21,7 @@
 #include <commdlg.h>      
 #include <shellapi.h>
 #include <shlwapi.h>
+#include <shlobj.h>
 #include <objbase.h>
 #include <dwmapi.h>       
 #include <mmsystem.h>     
@@ -29,18 +30,22 @@
 #include "WebView2.h"
 #include "ui_crypto.h"          
 #include "appver.h"             
+#include "engine_host.h"
 
 #include <algorithm>   
 #include <atomic>
 #include <cctype>      
+#include <cwctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
 #include <deque>
 #include <intrin.h>   
 #include <immintrin.h> 
-#include <mutex>      
+#include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -58,6 +63,7 @@ static ICoreWebView2* g_webview = nullptr;
 static ICoreWebView2Controller* g_controller = nullptr;
 static ICoreWebView2Environment* g_env = nullptr;
 static std::atomic<bool> g_running{true};
+static std::atomic<int> g_wvFailKind{-1};
 
 static HANDLE g_job = nullptr;
 
@@ -76,8 +82,7 @@ static bool IsOurChildName(const wchar_t* n) {
   if (!n) return false;
   if (_wcsnicmp(n, L"RapfiEngine-", 12) == 0) return true;      
   if (_wcsicmp(n, L"GomokuVision.exe") == 0) return true;       
-  if (_wcsicmp(n, L"msedgewebview2.exe") == 0) return true;     
-  return false;
+              return false;
 }
 
 static std::string g_pending;           
@@ -113,6 +118,36 @@ static std::string CpuSplitStatusJson();
 static void FireTestHooks();
 
 static void OpenUpdateWindow();
+static void OpenSetWindow();
+static void CreateSetWindow();
+
+#define GB_BRAND_NAME L"Meter Gomoku"
+#define GB_BRAND_ACCENT L"Meter"
+#define GB_BRAND_REVIEW_TITLE L"Review and analyze（Meter Gomoku 4.55）"
+
+static const wchar_t* kRvcCls = L"GbCalcReviewChart";
+static const wchar_t* kRvcTitle = L"Chart · " GB_BRAND_NAME L" 4.55";
+static HWND      g_rvcHwnd = nullptr;
+static ICoreWebView2* g_rvcWebview = nullptr;
+static ICoreWebView2Controller* g_rvcController = nullptr;
+static bool      g_rvcCreating = false, g_rvcPageReady = false, g_rvcShown = false;
+static bool      g_rvcClosingAll = false;
+static std::string g_rvcPending;
+static std::string g_chartSnap;
+static void OpenChartWindow();
+static void CloseChartWindow();
+static void PostToChartPage(const std::string& json);
+
+// settings window globals (defined once here; used by MsgHandler mainSync relay too)
+static HWND      g_setHwnd = nullptr;
+static ICoreWebView2* g_setWebview = nullptr;
+static ICoreWebView2Controller* g_setController = nullptr;
+static bool g_setCreating = false, g_setPageReady = false;
+// Last play-state patch pushed by the main window. The settings window prewarms at boot and
+// can miss mainSync posts that happen before its page is ready; replaying this when it
+// announces "ready" keeps its snapshot in step (otherwise a stale settings edit could drag
+// the main window back to pve / re-show cards).
+static std::string g_mainPatch;
 
 static const UINT_PTR kRvTimerTestOpen = 3;  
 
@@ -212,6 +247,22 @@ static std::wstring Utf8ToWide(const std::string& s) {
   MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
   return w;
 }
+static std::string Utf8ToAnsi(const std::string& s) {
+  std::wstring w = Utf8ToWide(s);
+  if (w.empty()) return std::string();
+  int n = WideCharToMultiByte(CP_ACP, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+  std::string out((size_t)n, '\0');
+  WideCharToMultiByte(CP_ACP, 0, w.c_str(), (int)w.size(), &out[0], n, nullptr, nullptr);
+  return out;
+}
+static std::string AnsiToUtf8(const std::string& s) {
+  if (s.empty()) return std::string();
+  int n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), (int)s.size(), nullptr, 0);
+  if (n <= 0) return s;
+  std::wstring w((size_t)n, L'\0');
+  MultiByteToWideChar(CP_ACP, 0, s.c_str(), (int)s.size(), &w[0], n);
+  return WideToUtf8(w);
+}
 
 static void LogMsg(const std::string& s);        
 static DWORD g_bootT0 = 0;
@@ -263,11 +314,23 @@ static COLORREF MixColor(COLORREF a, COLORREF b, float t) {
   return RGB(cl((int)(ar + (br - ar) * t)), cl((int)(ag + (bg - ag) * t)), cl((int)(ab + (bb - ab) * t)));
 }
 
+static std::mutex g_logMu;
+
 static void LogMsg(const std::string& s) {
   wchar_t tmp[MAX_PATH] = {0};
   GetTempPathW(MAX_PATH, tmp);
   std::wstring path = Join(std::wstring(tmp), L"GomokuTrainer.log");
-  
+  SYSTEMTIME st; GetLocalTime(&st);
+  char head[64];
+  snprintf(head, sizeof(head), "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+
+  std::string line;
+  line.reserve(strlen(head) + s.size() + 2);
+  line.append(head, strlen(head));
+  line += s;
+  line += '\n';
+
+  std::lock_guard<std::mutex> lk(g_logMu);
   static DWORD lastLogRotate = 0;
   DWORD nowRot = GetTickCount();
   if (nowRot - lastLogRotate > 30000) {
@@ -280,12 +343,7 @@ static void LogMsg(const std::string& s) {
   }
   FILE* f = _wfopen(path.c_str(), L"ab");
   if (!f) return;
-  SYSTEMTIME st; GetLocalTime(&st);
-  char head[64];
-  snprintf(head, sizeof(head), "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-  fwrite(head, 1, strlen(head), f);
-  fwrite(s.data(), 1, s.size(), f);
-  fwrite("\n", 1, 1, f);
+  fwrite(line.data(), 1, line.size(), f);
   fclose(f);
 }
 
@@ -295,9 +353,11 @@ static void PostToPage(const std::string& json) {
   g_webview->PostWebMessageAsJson(w.c_str());
 }
 
-static const UINT_PTR kMainTimerOutbox = 6;       
-static const UINT_PTR kMainTimerHook = 7;         
-
+static const UINT_PTR kMainTimerOutbox = 6;
+static const UINT_PTR kMainTimerHook = 7;
+static const UINT_PTR kMainTimerPrewarmSet = 15;   // pre-create the settings window at boot
+static const UINT_PTR kMainTimerTestSetMin = 16;   // GB_TEST_SET_MINIMIZE: minimize the settings window
+static const UINT_PTR kMainTimerRecoverWv = 23;    
 static const UINT kMsgFlushOutbox = WM_APP + 2;
 
 static const UINT kMsgVisShot = WM_APP + 7;
@@ -312,23 +372,10 @@ static void ParseBalPairs(const std::string& s, const char* key, std::vector<std
 static void PostToLinkPageSoon(const std::string& json);
 static void PostToLinkPage(const std::string& json);
 
-static const UINT kMsgEngineFlush = WM_APP + 10;
-static std::atomic<bool> g_engineFlushPending{false};
-static std::atomic<bool> g_pushEngineOut{false};   
-static std::atomic<bool> g_pushEverOn{false};      
 
 static std::atomic<bool> g_linkSession(false);
-// ★ 2026-10-16：连线会话期间引擎输出（engineOut）投递目标 —— true=连线页，false=主页面。
-//   连线页（bridge.js）是纯推送消费方（无轮询），连线期间必须把 flush 改投连线页，
-//   否则 waitForMove 永远收不到搜索行 → 无评估、无蓝色落点。
-static std::atomic<bool> g_engineOutToLink{false};     
-static void RequestEngineFlush() {
-  if (!g_pushEngineOut.load()) return;
-  if (g_engineFlushPending.exchange(true)) return;   
-  if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, kMsgEngineFlush, 0, 0);
-  else g_engineFlushPending = false;
-}
 
+static std::atomic<int> g_syncInterval(200);   static std::atomic<int> g_syncGray(50);        static std::atomic<int> g_syncBlackOff(96);    static std::atomic<int> g_syncWhiteOff(96);    static std::atomic<int> g_syncBlackPct(33);    static std::atomic<int> g_syncWhitePct(33);    
 static std::vector<std::string> g_outboxPage;
 static std::vector<std::string> g_outboxRv;
 
@@ -478,19 +525,27 @@ static bool g_uiDark = true;
 static COLORREF g_uiBg = RGB(0x26, 0x27, 0x2a);   
 static COLORREF g_uiFg = RGB(0x9a, 0xa0, 0xa6);   
 static std::wstring g_uiText = L"加载中…";
-static bool g_mainPageShown = false;              
+static bool g_mainPageShown = false;
+static HWND g_splashLayer = nullptr;
+static const UINT_PTR kMainTimerSplashTop = 18;
+static const UINT_PTR kMainSplashTopIntervalMs = 20;
+static const UINT_PTR kMainTimerSplashFade = 21;
+static const UINT kMainSplashFadeStepMs = 16;
+static const int  kMainSplashFadeStep = 18;
+static int g_splashAlpha = 255;
+static const UINT_PTR kMainTimerRevealSettle = 20;   static const UINT kMainRevealSettleMs = 300;
+static const UINT_PTR kMainTimerPrewarmAll = 22;
+static const UINT kMainPrewarmDelayMs = 120;   static const UINT kBootRvPrewarmDelayMs = 400;  static bool g_bootPrewarmStarted = false;
 static const UINT_PTR kMainTimerReload = 5;
 static const UINT_PTR kMainTimerEval = 8;
 static const UINT_PTR kMainTimerTestLink = 10;
 static const UINT_PTR kMainTimerTestLinkScan = 11;
 static const UINT_PTR kMainTimerTestLinkCheck = 12;         
-// ★ 2026-10-16：回归探针（GB_TEST_LINK_PROBE=1）——① 空盘帧（应清置换表）
-//   ② 主窗口 → 连线窗的规则同步（应清置换表并按新规则重算）。
 static const UINT_PTR kMainTimerTestLinkProbe = 13;
 static const UINT_PTR kMainTimerTestLinkProbe2 = 14;
 
 static const UINT_PTR kMainTimerSysMem = 9;
-static const UINT kSysMemIntervalMs = 3000;
+static const UINT_PTR kMainTimerRevealFallback = 17;   static const UINT_PTR kMainTimerRetryCtl = 33;         static const UINT_PTR kMainTimerClipWatch = 34;        static const UINT kSysMemIntervalMs = 3000;
 static int g_mainReloads = 0;                    
 static int g_mainCtrlRebuilds = 0;               
 static std::wstring UiFile();
@@ -500,13 +555,20 @@ static std::string JKey(const char* name) {
 }
 static void LoadUiPrefs();
 static void SaveUiPrefs(const std::string& s);
-static void LoadEnginePrefs();
-static void SaveEnginePrefs(int threads, int hashMB);
+static void LoadLinkRecogPrefs();
+static std::string LinkRecogJson();
+static void ClampLinkRecog(int& interval, int& gray, int& blackOff, int& whiteOff,
+                           int& blackPct, int& whitePct);
 static void ApplyDarkTitleBar(HWND h, bool dark);
 static void SetWebviewBg(ICoreWebView2Controller* ctl, COLORREF c);
+static void SetWebviewBgTransparent(ICoreWebView2Controller* ctl);
+static bool GbPageSplashMode();
 static void RevealMainPage();
+static void ShowSplashLayer();
+static void HideSplashLayer();
 static void RevealRvPage();
 static void PaintSplash(HWND h, bool pageShown, const wchar_t* brand);
+static void StartBootPrewarm();
 
 static std::string JsonSubObject(const std::string& s, const char* key) {
   size_t p = s.find(key);
@@ -591,6 +653,615 @@ static std::wstring PickOpenTxtPath(HWND owner) {
   return std::wstring(buf);
 }
 
+static std::wstring PickDbPath(HWND owner, bool forSave, const std::wstring& suggested,
+                               const std::string& action = "") {
+  wchar_t buf[MAX_PATH] = {0};
+  wcsncpy(buf, suggested.c_str(), MAX_PATH - 1);
+  OPENFILENAMEW ofn = {};
+  ofn.lStructSize = sizeof(ofn);
+  ofn.hwndOwner = owner ? owner : g_hwnd;
+  const wchar_t* filter = L"棋谱库 (*.db)\0*.db\0所有文件 (*.*)\0*.*\0";
+  const wchar_t* defExt = L"db";
+  if (action == "importLib" || action == "exportLib") {
+    filter = L"弈心库 (*.lib)\0*.lib\0所有文件 (*.*)\0*.*\0";
+    defExt = L"lib";
+  } else if (action == "exportTxt" || action == "exportTxtAll") {
+    filter = L"文本 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0";
+    defExt = L"txt";
+  }
+  ofn.lpstrFilter = filter;
+  ofn.lpstrFile = buf;
+  ofn.nMaxFile = MAX_PATH;
+  ofn.lpstrDefExt = defExt;
+  ofn.lpstrTitle = forSave ? L"保存棋谱 / Save database" : L"打开棋谱 / Open database";
+  ofn.Flags = (forSave ? (OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST)
+                       : OFN_FILEMUSTEXIST) |
+              OFN_EXPLORER | OFN_NOCHANGEDIR;
+  BOOL ok = forSave ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn);
+  return ok ? std::wstring(buf) : L"";
+}
+
+struct DbJob {
+  std::string action, path, name, coord;
+  std::string mark, label;     int rule = 0;
+  // YixinBoard 全套 DB 操作：TVD 写值 / 批量删除类型 / 导出路径。
+  int mask = 1, value = 0, depth = 0;
+  std::string delType, outPath;
+  bool recursive = false;  // YXDELETEDATABASEALL <type>RECURSIVE ...
+  int gen = 0;   // page-side database session; echoed back so stale marks can be dropped
+};
+
+struct DbProc {
+  HANDLE inW = nullptr, outR = nullptr, hProc = nullptr;
+  std::wstring tmp, target;
+  int rule = -1;
+  int count = 0;
+  bool writable = false;   
+  bool alive() const { return hProc != nullptr; }
+  void close() {
+    if (hProc) { TerminateProcess(hProc, 0); CloseHandle(hProc); hProc = nullptr; }
+    if (inW) { CloseHandle(inW); inW = nullptr; }
+    if (outR) { CloseHandle(outR); outR = nullptr; }
+    if (!tmp.empty()) { DeleteFileW(tmp.c_str()); tmp.clear(); }
+    target.clear(); rule = -1; count = 0; writable = false;
+  }
+  bool spawn() {
+    std::wstring dir = Join(eng::host::EngineDir(), L"rapfi-native");
+    std::string variant = eng::GetCaps().variant;
+    if (variant.empty()) variant = "avx512vnni";
+    std::wstring exe = Join(dir, L"RapfiEngine-" + Utf8ToWide(variant) + L".exe");
+    if (!FileExists(exe)) exe = Join(dir, L"RapfiEngine-sse.exe");
+
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
+    HANDLE inR = nullptr, outW = nullptr;
+    if (!CreatePipe(&inR, &inW, &sa, 0)) return false;
+    if (!CreatePipe(&outR, &outW, &sa, 0)) {
+      CloseHandle(inR); CloseHandle(inW); inW = nullptr; CloseHandle(outR); outR = nullptr;
+      return false;
+    }
+    SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = inR; si.hStdOutput = outW; si.hStdError = outW;
+    PROCESS_INFORMATION pi = {};
+    std::wstring cmd = L"\"" + exe + L"\"";
+    std::vector<wchar_t> cbuf(cmd.begin(), cmd.end()); cbuf.push_back(0);
+    bool started = CreateProcessW(nullptr, cbuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                  nullptr, dir.c_str(), &si, &pi) != FALSE;
+    CloseHandle(inR); CloseHandle(outW);
+    if (!started) {
+      CloseHandle(inW); inW = nullptr; CloseHandle(outR); outR = nullptr;
+      return false;
+    }
+    CloseHandle(pi.hThread);
+    if (g_job) AssignProcessToJobObject(g_job, pi.hProcess);
+    hProc = pi.hProcess;
+    return true;
+  }
+  bool send(const std::string& script) {
+    if (!inW || script.empty()) return false;
+    DWORD written = 0;
+    return WriteFile(inW, script.data(), (DWORD)script.size(), &written, nullptr) != FALSE;
+  }
+    bool wait(const char* token, DWORD timeoutMs, std::string& lines) {
+    std::string pending;
+    char rb[8192];
+    bool found = false;
+    ULONGLONG t0 = GetTickCount64();
+    while (GetTickCount64() - t0 < timeoutMs) {
+      DWORD avail = 0;
+      if (!PeekNamedPipe(outR, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) {
+        if (WaitForSingleObject(hProc, 30) == WAIT_OBJECT_0) {
+          while (PeekNamedPipe(outR, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD n = 0; avail = avail > (DWORD)sizeof(rb) ? (DWORD)sizeof(rb) : avail;
+            if (!ReadFile(outR, rb, avail, &n, nullptr) || !n) break;
+            pending.append(rb, n);
+          }
+          break;
+        }
+        continue;
+      }
+      DWORD n = 0, want = avail > (DWORD)sizeof(rb) ? (DWORD)sizeof(rb) : avail;
+      if (!ReadFile(outR, rb, want, &n, nullptr) || !n) break;
+      pending.append(rb, n);
+      size_t pos;
+      while ((pos = pending.find('\n')) != std::string::npos) {
+        std::string line = pending.substr(0, pos);
+        pending.erase(0, pos + 1);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (lines.size() < 4 * 1024 * 1024) { lines += line; lines += '\n'; }
+        if (line.find(token) != std::string::npos) found = true;
+      }
+      if (found) break;
+    }
+    return found;
+  }
+};
+
+static std::wstring DbAsciiTempPath() {
+  wchar_t buf[MAX_PATH] = {0};
+  DWORD n = GetTempPathW(MAX_PATH, buf);
+  std::wstring base = (n && n < MAX_PATH) ? std::wstring(buf) : std::wstring(L"C:\\Windows\\Temp\\");
+  for (wchar_t c : base) if (c > 127) { base = L"C:\\Windows\\Temp\\"; break; }
+  static std::atomic<int> seq{0};
+    return base + L"gbcalc-db-" + std::to_wstring(GetCurrentProcessId()) +
+         L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(++seq) + L".db";
+}
+
+/* YixinBoard 把打开的库同时交给搜索引擎（Rapfi setDatabase 会 attach 到 Engine）。
+   我们给主引擎一份稳定的 ASCII 镜像：中文真路径不能直发，且查询 worker 的临时库
+   每次重载都会换名字，主引擎必须一直指着同一份文件。 */
+static std::wstring DbEngineBookPath() {
+  wchar_t buf[MAX_PATH] = {0};
+  DWORD n = GetTempPathW(MAX_PATH, buf);
+  std::wstring base = (n && n < MAX_PATH) ? std::wstring(buf) : std::wstring(L"C:\\Windows\\Temp\\");
+  for (wchar_t c : base) if (c > 127) { base = L"C:\\Windows\\Temp\\"; break; }
+  return base + L"gbcalc-engine-book-" + std::to_wstring(GetCurrentProcessId()) + L".db";
+}
+
+/* 与 Rapfi YXDBStorage::flush() 的 num_backups_on_save=2 同款轮转：
+   _bak2 <- _bak1 <- 当前文件，然后当前文件才被新库替换。 */
+static void DbRotateBackups(const std::wstring& target) {
+  if (!FileExists(target)) return;
+  size_t slash = target.find_last_of(L"\\/");
+  size_t dot = target.find_last_of(L'.');
+  bool hasExt = (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash));
+  std::wstring stem = hasExt ? target.substr(0, dot) : target;
+  std::wstring ext = hasExt ? target.substr(dot) : std::wstring();
+  for (int i = 2; i >= 1; --i) {
+    std::wstring from = (i == 1) ? target : (stem + L"_bak" + std::to_wstring(i - 1) + ext);
+    std::wstring to = stem + L"_bak" + std::to_wstring(i) + ext;
+    DeleteFileW(to.c_str());
+    MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+  }
+}
+
+static void DbPublishEngineBook(const std::wstring& target, int rule) {
+  std::wstring mirror = DbEngineBookPath();
+  DeleteFileW(mirror.c_str());
+  if (!CopyFileW(target.c_str(), mirror.c_str(), FALSE)) {
+    LogMsg("[db] engine book mirror failed err=" + std::to_string(GetLastError()));
+    return;
+  }
+  eng::BookAttach(WideToUtf8(mirror), rule, true);
+}
+
+static void DbDetachEngineBook() {
+  eng::BookAttach("", 0, true);
+  DeleteFileW(DbEngineBookPath().c_str());
+}
+
+static void DbPostResult(const DbJob& j, bool ok, int n, const std::string& msg) {
+  std::wstring wp = Utf8ToWide(j.path);
+  size_t slash = wp.find_last_of(L"\\/");
+  std::wstring file = (slash == std::wstring::npos) ? wp : wp.substr(slash + 1);
+      LogMsg("[db] result action=" + j.action + " ok=" + (ok ? "1" : "0") +
+         " n=" + std::to_string(n) + " file=" + WideToUtf8(file) +
+         (msg.empty() ? "" : (" err=" + msg.substr(0, 160))));
+  PostToPageSoon(std::string("{\"type\":\"dbResult\",\"action\":") + JsonQuote(j.action) +
+             ",\"ok\":" + (ok ? "true" : "false") +
+             ",\"gen\":" + std::to_string(j.gen) +
+             ",\"rule\":" + std::to_string(j.rule) +
+             ",\"path\":" + JsonQuote(j.path) +
+             ",\"file\":" + JsonQuote(WideToUtf8(file)) +
+             ",\"name\":" + JsonQuote(j.name) +
+             ",\"n\":" + std::to_string(n) +
+             ",\"msg\":" + JsonQuote(ok ? "" : msg.substr(0, 240)) + "}");
+}
+
+static bool DbLoad(DbProc& proc, const std::wstring& target, int rule, bool readonly,
+                   int& count, std::string& err) {
+  proc.close();
+  LogMsg("[db] load begin rule=" + std::to_string(rule) + " ro=" + (readonly ? "1" : "0") +
+         " target=" + WideToUtf8(target));
+  std::wstring tmp = DbAsciiTempPath();
+  if (target.empty()) { err = "empty path"; return false; }
+  if (!CopyFileW(target.c_str(), tmp.c_str(), FALSE)) {
+    DWORD why = GetLastError();
+    if (why == ERROR_FILE_NOT_FOUND) {
+            DeleteFileW(tmp.c_str());
+    } else if (why == ERROR_FILE_EXISTS || why == ERROR_ALREADY_EXISTS) {
+      DeleteFileW(tmp.c_str());
+      if (!CopyFileW(target.c_str(), tmp.c_str(), FALSE)) {
+        err = "copy retry failed"; proc.close(); return false;
+      }
+    } else {
+      err = "copy failed:" + std::to_string(why);
+      proc.close(); return false;
+    }
+  }
+  if (!proc.spawn()) { err = "engine start failed"; DeleteFileW(tmp.c_str()); return false; }
+  std::string script = "START 15\nINFO DATABASE_READONLY " + std::string(readonly ? "1" : "0") +
+                       "\nINFO RULE " + std::to_string(rule) +
+                       "\nYXSETDATABASE " + WideToUtf8(tmp) + "\n";
+    bool creating = !FileExists(target);
+  std::string out;
+  const char* token = creating ? "Opening yixin database" : "Loaded Yixin database";
+  if (!proc.send(script) || !proc.wait(token, 120000, out)) {
+    err = out.empty() ? "database load timeout" : out.substr(0, 200);
+    LogMsg("[db] load failed: " + err.substr(0, 200));
+    proc.close(); DeleteFileW(tmp.c_str()); return false;
+  }
+  LogMsg("[db] load done out=" + out.substr(0, 200));
+  count = 0;
+  size_t p = out.find("Loaded Yixin database (");
+  if (p != std::string::npos) {
+    p += std::string("Loaded Yixin database (").size();
+    count = std::atoi(out.c_str() + p);
+  }
+  proc.tmp = tmp; proc.target = target; proc.rule = rule; proc.count = count;
+  proc.writable = !readonly;
+  return true;
+}
+
+/* YixinDB 的 key 里带着 rule，同一本库在错误规则下查询会「什么都查不到」。
+   参考 Rapfi/YixinBoard 的做法：打开后对 0/1/2 三种规则各查一次根节点，
+   按「带 boardText 的点数 × 1000 + 子节点数」打分，得分最高的就是库规则。 */
+static int DbProbeRule(DbProc& proc, const std::string& coord) {
+  int bestRule = -1, bestScore = -1;
+  for (int r = 0; r <= 2; ++r) {
+    std::string script = "INFO RULE " + std::to_string(r) + "\nYXQUERYDATABASEALL " +
+                         (coord.empty() ? std::string() : coord + " ") + "DONE\n";
+    std::string out;
+    if (!proc.send(script) || !proc.wait("DATABASE DONE", 8000, out)) continue;
+    int lines = 0, texts = 0;
+    std::istringstream in(out);
+    std::string line;
+    while (std::getline(in, line)) {
+      size_t p = line.find("MESSAGE DATABASE ");
+      if (p == std::string::npos) continue;
+      std::string rest = line.substr(p + std::string("MESSAGE DATABASE ").size());
+      if (rest.compare(0, 4, "DONE") == 0 || rest.compare(0, 7, "REFRESH") == 0) continue;
+      lines++;
+      std::istringstream ss(rest);
+      int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0;
+      if (!(ss >> a >> b >> c >> d >> e >> f >> g)) continue;
+      std::string tail;
+      std::getline(ss, tail);
+      while (!tail.empty() && tail[0] == ' ') tail.erase(tail.begin());
+      size_t z = tail.find('\0');
+      if (z != std::string::npos) tail.resize(z);
+      if (!tail.empty()) texts++;
+    }
+    int score = texts * 1000 + lines;
+    if (score > bestScore) { bestScore = score; bestRule = r; }
+  }
+  if (bestRule < 0) bestRule = 0;
+  // 探测循环最后一条 INFO RULE 2 会留在引擎里；收尾恢复，否则后续查询用错规则。
+  proc.send("INFO RULE " + std::to_string(bestRule) + "\n");
+  return bestRule;
+}
+
+static void DbPostMarks(const DbJob& j, const std::string& lines) {
+  std::string json = "{\"type\":\"dbMarks\",\"gen\":" + std::to_string(j.gen) + ",\"marks\":[";
+  bool first = true;
+  std::istringstream in(lines);
+  std::string line;
+  while (std::getline(in, line)) {
+    size_t p = line.find("MESSAGE DATABASE ");
+    if (p == std::string::npos) continue;
+    std::string rest = line.substr(p + std::string("MESSAGE DATABASE ").size());
+    if (rest.compare(0, 4, "DONE") == 0) continue;
+    std::istringstream ss(rest);
+    int x = -1, y = -1, label = 0, val = 0, depth = 0, bound = 0, hasCmt = 0;
+    if (!(ss >> x >> y >> label >> val >> depth >> bound >> hasCmt)) continue;
+    if (x < 0 || x >= 15 || y < 0 || y >= 15) continue;
+    std::string text;
+    std::getline(ss, text);
+    while (!text.empty() && text[0] == ' ') text.erase(text.begin());
+    size_t z = text.find('\0');
+    if (z != std::string::npos) text.resize(z);
+            bool hasHi = false;
+    for (unsigned char c : text) if (c >= 0x80) { hasHi = true; break; }
+    if (hasHi) text = AnsiToUtf8(text);
+    if (text.empty() && label >= 0) {
+            unsigned int lv = (unsigned int)label;
+      for (int sh = 24; sh >= 0; sh -= 8) {
+        char c = (char)((lv >> sh) & 0xff);
+        if (c && c >= 32 && c < 127) text.push_back(c);
+      }
+    }
+    if (text.size() > 8) text.resize(8);
+    if (text.empty()) continue;
+    if (!first) json += ','; first = false;
+    json += "{\"x\":" + std::to_string(x) + ",\"y\":" + std::to_string(14 - y) +
+            ",\"t\":" + JsonQuote(text) + "}";
+  }
+  json += "]}";
+  PostToPageSoon(json);
+}
+
+static std::mutex g_dbQueueMtx;
+static std::condition_variable g_dbQueueCv;
+static std::deque<DbJob> g_dbQueue;
+
+static void DbWorkerLoop() {
+  DbProc proc;
+  while (true) {
+    DbJob j;
+    {
+      std::unique_lock<std::mutex> lk(g_dbQueueMtx);
+      g_dbQueueCv.wait(lk, [] { return !g_dbQueue.empty(); });
+      j = g_dbQueue.front(); g_dbQueue.pop_front();
+    }
+    std::wstring target = Utf8ToWide(j.path);
+
+    if (j.action == "clear") {
+      DbDetachEngineBook();
+      proc.close();
+      PostToPageSoon("{\"type\":\"dbCleared\",\"gen\":" + std::to_string(j.gen) + "}");
+      continue;
+    }
+    if (j.action == "query") {
+      if (!proc.alive()) { DbPostMarks(j, ""); continue; }
+      std::string out;
+      bool ok = proc.send("YXQUERYDATABASEALL " + j.coord + " DONE\n") &&
+                proc.wait("DATABASE DONE", 8000, out);
+      DbPostMarks(j, ok ? out : "");
+      continue;
+    }
+
+    // YixinBoard: yxquerydatabaseone / yxquerydatabasetext。回包走 dbInfo，
+    // 由页面把局面值或注释显示在状态行，不挂到棋盘标注层。
+    if (j.action == "queryOne" || j.action == "queryText" || j.action == "queryAllText") {
+      if (!proc.alive() || proc.target != target || proc.rule != j.rule) {
+        int c = 0; std::string e;
+        if (!DbLoad(proc, target, j.rule, true, c, e)) { DbPostResult(j, false, 0, e); continue; }
+      }
+      bool one = (j.action == "queryOne");
+      // YXQUERYDATABASEALLT = queryDatabaseAll + queryDatabaseText(getPosition=false)，
+      // 先吐局面标注再给一条 DATABASE TEXT "<全库文本>"，所以 token 仍是 DATABASE TEXT。
+      const char* cmdName = (j.action == "queryAllText") ? "YXQUERYDATABASEALLT "
+                            : (one ? "YXQUERYDATABASEONE " : "YXQUERYDATABASETEXT ");
+      std::string out;
+      bool ok = proc.send(std::string(cmdName) + j.coord + " DONE\n") &&
+                proc.wait(one ? "DATABASE ONE" : "DATABASE TEXT",
+                          (j.action == "queryAllText") ? 20000 : 8000, out);
+      if (!ok) { DbPostResult(j, false, 0, "query failed"); continue; }
+      std::string key = one ? "MESSAGE DATABASE ONE " : "MESSAGE DATABASE TEXT ";
+      size_t p = out.find(key);
+      std::string rest = (p == std::string::npos) ? std::string() : out.substr(p + key.size());
+      while (!rest.empty() && rest[0] == ' ') rest.erase(rest.begin());
+      if (!one) {
+        while (rest.size() >= 2 && rest.front() == '"' && rest.back() == '"')
+          rest = rest.substr(1, rest.size() - 2);
+        bool hi = false;
+        for (unsigned char c : rest) if (c >= 0x80) { hi = true; break; }
+        if (hi) rest = AnsiToUtf8(rest);
+      }
+      PostToPageSoon("{\"type\":\"dbInfo\",\"gen\":" + std::to_string(j.gen) +
+                     ",\"kind\":" + JsonQuote(j.action) +
+                     ",\"text\":" + JsonQuote(rest) + "}");
+      continue;
+    }
+
+    // YixinBoard: yxedittvddatabase / yxedittextdatabase / yxdeletedatabaseone|all。
+    // 写完必须落盘真路径、轮转备份、再让主引擎重新挂库。
+    if (j.action == "editComment" || j.action == "editTVD" ||
+        j.action == "deleteOne" || j.action == "deleteAll") {
+      int cnt = 0; std::string e;
+      bool have = proc.alive() && proc.target == target && proc.rule == j.rule &&
+                  proc.writable && !proc.tmp.empty();
+      if (!have && !DbLoad(proc, target, j.rule, false, cnt, e)) {
+        DbPostResult(j, false, 0, e); continue;
+      }
+      std::string script;
+      std::string pos = j.coord.empty() ? std::string() : (j.coord + " ");
+      if (j.action == "editComment") {
+        script = "YXEDITTEXTDATABASE \"" + Utf8ToAnsi(j.label) + "\" " + pos + "DONE\n";
+      } else if (j.action == "editTVD") {
+        std::string lab = j.label.empty() ? std::string("W") : j.label;
+        script = "YXEDITTVDDATABASE " + std::to_string(j.mask > 0 ? j.mask : 1) + " " +
+                 lab + " " + std::to_string(j.value) + " " + std::to_string(j.depth) +
+                 "\n" + pos + "DONE\n";
+      } else if (j.action == "deleteOne") {
+        script = "YXDELETEDATABASEONE " + pos + "DONE\n";
+      } else {
+        // Rapfi: YXDELETEDATABASEALL <type>[RECURSIVE] <pos>DONE
+        // RECURSIVE 让不匹配记录的后续分支也不再遍历（NoDeleteRecursive）。
+        std::string typ = j.delType;
+        if (j.recursive && !typ.empty()) typ += "RECURSIVE";
+        script = "YXDELETEDATABASEALL " +
+                 (typ.empty() ? std::string() : (typ + " ")) + pos + "DONE\n";
+      }
+      script += "YXSAVEDATABASE\n";
+      std::string out;
+      bool ok = proc.send(script) && proc.wait("DATABASE SAVE DONE", 30000, out);
+      if (ok) { DbRotateBackups(target);
+        ok = MoveFileExW(proc.tmp.c_str(), target.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE; }
+      if (!ok) { DbPostResult(j, false, 0, out.empty() ? "db edit failed" : out.substr(0, 200));
+                 proc.close(); continue; }
+      proc.tmp.clear();
+      DbLoad(proc, target, j.rule, true, cnt, e);
+      DbPublishEngineBook(target, j.rule);
+      DbPostResult(j, true, 0, "");
+      continue;
+    }
+
+    // YixinBoard: yxdbtotxt / yxdbtolib / yxdbtsplit。引擎只认窄字符路径，
+    // 先写 ASCII 临时文件再 CopyFileW 回用户选中的真路径。
+    if (j.action == "exportTxt" || j.action == "exportTxtAll" ||
+        j.action == "exportLib" || j.action == "split") {
+      if (!proc.alive() || proc.target != target || proc.rule != j.rule) {
+        int c = 0; std::string e;
+        if (!DbLoad(proc, target, j.rule, true, c, e)) { DbPostResult(j, false, 0, e); continue; }
+      }
+      std::wstring outPath = Utf8ToWide(j.outPath.empty() ? j.path : j.outPath);
+      std::wstring tmp = DbAsciiTempPath();
+      std::string cmd, token;
+      if (j.action == "exportTxt") { cmd = "YXDBTOTXT "; token = "Wrote "; }
+      else if (j.action == "exportTxtAll") { cmd = "YXDBTOTXTALL "; token = "Wrote "; }
+      else if (j.action == "exportLib") { cmd = "YXDBTOLIB "; token = "Exported "; }
+      else { cmd = "YXDBSPLIT "; token = "Write "; }
+      std::string out;
+      bool ok = proc.send(cmd + WideToUtf8(tmp) + "\n") &&
+                proc.wait(token.c_str(), 120000, out);
+      if (ok) ok = CopyFileW(tmp.c_str(), outPath.c_str(), FALSE) != FALSE;
+      DeleteFileW(tmp.c_str());
+      DbPostResult(j, ok, 0, ok ? "" : (out.empty() ? "export failed" : out.substr(0, 200)));
+      continue;
+    }
+
+    // YixinBoard: yxlibtodb / yxdbmerge。导入后必须落盘 + 轮转备份 + 主引擎重挂。
+    if (j.action == "importLib" || j.action == "merge") {
+      int cnt = 0; std::string e;
+      bool have = proc.alive() && proc.target == target && proc.rule == j.rule &&
+                  proc.writable && !proc.tmp.empty();
+      if (!have && !DbLoad(proc, target, j.rule, false, cnt, e)) {
+        DbPostResult(j, false, 0, e); continue;
+      }
+      std::wstring src = Utf8ToWide(j.outPath.empty() ? j.path : j.outPath);
+      std::wstring tmp = DbAsciiTempPath();
+      if (!CopyFileW(src.c_str(), tmp.c_str(), FALSE)) {
+        DbPostResult(j, false, 0, "lib copy failed"); continue;
+      }
+      bool imp = (j.action == "importLib");
+      std::string out;
+      bool ok = proc.send(std::string(imp ? "YXLIBTODB " : "YXDBMERGE ") +
+                          WideToUtf8(tmp) + "\n") &&
+                proc.wait(imp ? "Imported " : "Merged ", 120000, out);
+      DeleteFileW(tmp.c_str());
+      if (ok) ok = proc.send("YXSAVEDATABASE\n") &&
+                   proc.wait("DATABASE SAVE DONE", 30000, out);
+      if (ok) { DbRotateBackups(target);
+        ok = MoveFileExW(proc.tmp.c_str(), target.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE; }
+      if (!ok) { DbPostResult(j, false, 0, out.empty() ? "import failed" : out.substr(0, 200));
+                 proc.close(); continue; }
+      proc.tmp.clear();
+      DbLoad(proc, target, j.rule, true, cnt, e);
+      DbPublishEngineBook(target, j.rule);
+      DbPostResult(j, true, 0, "");
+      continue;
+    }
+
+            if (j.action == "annot") {
+      if (j.mark.empty() || j.label.empty()) { DbPostResult(j, false, 0, "empty mark"); continue; }
+      if (!(proc.alive() && proc.target == target && proc.rule == j.rule && proc.writable)) {
+        int cnt = 0; std::string e;
+        if (!DbLoad(proc, target, j.rule, false, cnt, e)) { DbPostResult(j, false, 0, e); continue; }
+      }
+      std::string gbk = Utf8ToAnsi(j.label);
+      std::string pos = j.coord.empty() ? std::string() : (j.coord + " ");
+      std::string script = "YXEDITLABELDATABASE " + j.mark + " " + gbk + "\n" +
+                           pos + "DONE\nYXSAVEDATABASE\n";
+      std::string out;
+      bool ok = proc.send(script) && proc.wait("DATABASE SAVE DONE", 30000, out);
+      if (ok) DbRotateBackups(target); if (ok) ok = MoveFileExW(proc.tmp.c_str(), target.c_str(),
+                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+      if (!ok) { DbPostResult(j, false, 0, out.empty() ? "annot failed" : out.substr(0, 200));
+                 proc.close(); continue; }
+      proc.tmp.clear();
+      int cnt = 0; std::string e;
+      DbLoad(proc, target, j.rule, true, cnt, e);
+      DbPublishEngineBook(target, j.rule);
+      DbPostResult(j, true, 0, "");
+      continue;
+    }
+
+    int n = 0;
+    std::string err;
+    if (j.action == "open") {
+      int count = 0;
+      if (proc.alive() && proc.target == target && proc.rule == j.rule) {
+        count = proc.count;
+      } else {
+        if (!DbLoad(proc, target, j.rule, true, count, err)) {
+          DbPostResult(j, false, 0, err); continue;
+        }
+      }
+      // 探测库本身使用的规则，探测到不同规则就用它重新装载（汉字标注全靠这个）。
+      int realRule = DbProbeRule(proc, "");
+      if (realRule >= 0 && realRule != j.rule) {
+        int n2 = 0; std::string e2;
+        if (DbLoad(proc, target, realRule, true, n2, e2)) {
+          count = n2; j.rule = realRule;
+        }
+      }
+      // 与 YixinBoard 的 setDatabase 对齐：主搜索引擎也挂上这本库，查库着法参与搜索。
+      DbPublishEngineBook(target, j.rule);
+      DbPostResult(j, true, count, "");
+      continue;
+    }
+
+    if (j.action == "new") {
+      DeleteFileW(target.c_str());         int count = 0;
+      if (!DbLoad(proc, target, j.rule, false, count, err)) { DbPostResult(j, false, 0, err); continue; }
+      std::string out;
+      bool ok = proc.send("YXSAVEDATABASE\n") && proc.wait("DATABASE SAVE DONE", 30000, out);
+      if (ok) DbRotateBackups(target); if (ok) ok = MoveFileExW(proc.tmp.c_str(), target.c_str(),
+                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+      if (!ok) { DbPostResult(j, false, 0, "save failed"); proc.close(); continue; }
+      proc.tmp.clear();
+            DbLoad(proc, target, j.rule, true, count, err);
+      DbPublishEngineBook(target, j.rule);
+      DbPostResult(j, true, 0, "");
+      continue;
+    }
+
+        std::vector<std::string> pts;
+    std::istringstream iss(j.coord);
+    std::string one;
+    while (iss >> one) if (!one.empty()) pts.push_back(one);
+    n = (int)pts.size();
+    if (!n) { DbPostResult(j, false, 0, "empty"); continue; }
+    if (!(proc.alive() && proc.target == target && proc.rule == j.rule && !proc.tmp.empty())) {
+      int count = 0;
+      if (!DbLoad(proc, target, j.rule, false, count, err)) { DbPostResult(j, false, 0, err); continue; }
+    }
+    std::string script = "INFO DATABASE_READONLY 0\n";
+    std::string prefix;
+    for (int i = 0; i < n; ++i) {
+      prefix += (i ? " " : "") + pts[i];
+      script += "YXEDITTEXTDATABASE \"" + j.name + "\" " + prefix + " DONE\n";
+    }
+    script += "YXSAVEDATABASE\n";
+    std::string out;
+    bool ok = proc.send(script) && proc.wait("DATABASE SAVE DONE", 30000, out);
+    if (ok) DbRotateBackups(target); if (ok) ok = MoveFileExW(proc.tmp.c_str(), target.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    if (!ok) { DbPostResult(j, false, 0, out.empty() ? "save failed" : out.substr(0, 200)); continue; }
+    proc.tmp.clear();
+    proc.send("INFO DATABASE_READONLY 1\n");
+    DbPublishEngineBook(target, j.rule);
+    DbPostResult(j, true, n, "");
+  }
+}
+
+static void DbQueuePush(const DbJob& j) {
+  {
+    std::lock_guard<std::mutex> lk(g_dbQueueMtx);
+    g_dbQueue.push_back(j);
+  }
+  g_dbQueueCv.notify_one();
+  static std::once_flag once;
+  std::call_once(once, [] { std::thread t(DbWorkerLoop); t.detach(); });
+}
+
+static void DbOpFromPage(const std::string& s) {
+  DbJob j;
+  j.action = JsonStrAfter(s, "\"action\":");
+  j.path = JsonStrAfterDecoded(s, "\"path\":");
+  j.name = JsonStrAfterDecoded(s, "\"name\":");
+  j.coord = JsonStrAfterDecoded(s, "\"coord\":");
+  j.mark = JsonStrAfterDecoded(s, "\"mark\":");
+  j.label = JsonStrAfterDecoded(s, "\"label\":");
+  j.mask = JsonIntAfter(s, "\"mask\":");   if (j.mask <= 0) j.mask = 1;
+  j.value = JsonIntAfter(s, "\"value\":");
+  j.depth = JsonIntAfter(s, "\"depth\":");
+  j.delType = JsonStrAfterDecoded(s, "\"delType\":");
+  j.outPath = JsonStrAfterDecoded(s, "\"outPath\":");
+  j.recursive = s.find("\"recursive\":true") != std::string::npos;
+  j.rule = JsonIntAfter(s, "\"rule\":");
+  if (j.rule < 0 || j.rule > 2) j.rule = 0;
+  j.gen = JsonIntAfter(s, "\"gen\":");
+  if (j.gen < 0) j.gen = 0;
+  DbQueuePush(j);
+}
+
 static bool TestFlag(const char* name) {
   char v[8] = {0};
   return GetEnvironmentVariableA(name, v, sizeof(v)) && v[0] == '1';
@@ -662,6 +1333,40 @@ static TxtSaveResult SaveTxtFromPage(const std::string& s, HWND owner) {
   return r;
 }
 
+struct DocxSaveResult { bool ok; std::wstring path; };
+
+static DocxSaveResult SaveDocxFromPage(const std::string& s, HWND owner) {
+  DocxSaveResult r = { false, L"" };
+  std::string name = JsonStrAfter(s, "\"name\":");
+  std::string data = JsonStrAfter(s, "\"data\":");
+  if (name.empty()) name = "gomoku-analysis.docx";
+  size_t p = data.find("base64,");
+  std::vector<unsigned char> bin = (p == std::string::npos)
+      ? std::vector<unsigned char>() : Base64Decode(data.substr(p + 7));
+  if (bin.empty()) { LogMsg("[docx] payload is empty - nothing written"); return r; }
+
+  std::wstring path;
+  char tv[1024] = {0};
+  DWORD tn = GetEnvironmentVariableA("GB_TEST_SAVE_DOCX", tv, sizeof(tv));
+  if (tn > 0 && tn < sizeof(tv)) {
+    path = Utf8ToWide(tv);
+  } else {
+    path = PickSavePathAs(Utf8ToWide(name), owner,
+                          L"Word 文档 (*.docx)\0*.docx\0所有文件 (*.*)\0*.*\0",
+                          L"docx", L"导出分析报告 / Export analysis");
+  }
+  if (path.empty()) { LogMsg("[docx] export cancelled by user"); return r; }
+
+  FILE* f = _wfopen(path.c_str(), L"wb");
+  if (!f) { LogMsg("[docx] cannot open for write: " + WideToUtf8(path)); return r; }
+  fwrite(bin.data(), 1, bin.size(), f);
+  fclose(f);
+  r.ok = true;
+  r.path = path;
+  LogMsg("[docx] written: " + WideToUtf8(path) + " (" + std::to_string(bin.size()) + " bytes)");
+  return r;
+}
+
 static std::string ReadTxtMessage(HWND owner) {
   std::wstring path;
   char tv[1024] = {0};
@@ -685,6 +1390,305 @@ static std::string ReadTxtMessage(HWND owner) {
   return "{\"type\":\"histTxt\",\"text\":" + JsonQuote(txt) + "}";
 }
 
+static std::wstring BatchSafeName(std::wstring s) {
+  if (s.empty()) s = L"position";
+  for (auto& c : s) {
+    if (c == L'\\' || c == L'/' || c == L':' || c == L'*' || c == L'?' ||
+        c == L'"' || c == L'<' || c == L'>' || c == L'|') c = L'_';
+  }
+  if (s.size() > 90) s.resize(90);
+  return s;
+}
+static bool BatchEnsureDir(const std::wstring& p) {
+  if (p.empty()) return false;
+  if (CreateDirectoryW(p.c_str(), nullptr)) return true;
+  return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+static bool BatchWriteFile(const std::wstring& dir, const std::wstring& name,
+                           const std::string& data, std::wstring* outPath) {
+  if (!BatchEnsureDir(dir)) return false;
+  std::wstring base = BatchSafeName(name);
+  if (base.size() < 4 || _wcsicmp(base.c_str() + base.size() - 4, L".tsv") != 0) base += L".tsv";
+  std::wstring path = Join(dir, base);
+  FILE* f = _wfopen(path.c_str(), L"wb");
+  if (!f) return false;
+  const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
+  fwrite(bom, 1, sizeof(bom), f);
+  fwrite(data.data(), 1, data.size(), f);
+  fclose(f);
+  if (outPath) *outPath = path;
+  return true;
+}
+static std::wstring BatchHistRoot() { return Join(ExeDir(), L"Analyze history"); }
+static bool BatchDateOk(const std::wstring& d) {
+  if (d.size() != 10) return false;
+  for (size_t i = 0; i < d.size(); i++)
+    if (!(iswdigit((wint_t)d[i]) || d[i] == L'-')) return false;
+  return true;
+}
+static std::string BatchReadSmall(const std::wstring& path, size_t cap) {
+  FILE* f = _wfopen(path.c_str(), L"rb");
+  if (!f) return "";
+  std::string txt;
+  char buf[4096];
+  size_t got;
+  while ((got = fread(buf, 1, sizeof(buf), f)) > 0 && txt.size() < cap) txt.append(buf, got);
+  fclose(f);
+  if (txt.size() > cap) txt.resize(cap);
+  return txt;
+}
+static bool IsCodeFilePath(const std::wstring& p) {
+  size_t dot = p.find_last_of(L'.');
+  if (dot == std::wstring::npos) return false;
+  std::wstring e = p.substr(dot);
+  for (auto& c : e) c = (wchar_t)towlower(c);
+  return e == L".sgf" || e == L".txt" || e == L".tsv" || e == L".csv";
+}
+static std::string OpenFileMsgFromPath(const std::wstring& path) {
+  if (!IsCodeFilePath(path) || !FileExists(path)) return "";
+  std::string text = BatchReadSmall(path, 64 * 1024);
+  if (text.empty()) return "";
+  size_t s = path.find_last_of(L"\\/");
+  std::wstring base = (s == std::wstring::npos) ? path : path.substr(s + 1);
+  return "{\"type\":\"openFile\",\"name\":" + JsonQuote(WideToUtf8(base)) +
+    ",\"text\":" + JsonQuote(text) + "}";
+}
+struct TsvSaveResult { bool ok; std::wstring path; };
+static TsvSaveResult SaveTsvFromPage(const std::string& s, HWND owner) {
+  TsvSaveResult r = { false, L"" };
+  std::string name = JsonStrAfterDecoded(s, "\"name\":");
+  std::string data = JsonStrAfterDecoded(s, "\"data\":");
+  if (name.empty()) name = "analysis.tsv";
+  std::wstring path = PickSavePathAs(Utf8ToWide(name), owner,
+                                     L"TSV 表格 (*.tsv)\0*.tsv\0所有文件 (*.*)\0*.*\0",
+                                     L"tsv", L"导出局面分析 / Export position");
+  if (path.empty()) { LogMsg("[batch] tsv export cancelled"); return r; }
+  FILE* f = _wfopen(path.c_str(), L"wb");
+  if (!f) { LogMsg("[batch] cannot write tsv: " + WideToUtf8(path)); return r; }
+  const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
+  fwrite(bom, 1, sizeof(bom), f);
+  fwrite(data.data(), 1, data.size(), f);
+  fclose(f);
+  r.ok = true; r.path = path;
+  LogMsg("[batch] tsv saved: " + WideToUtf8(path) + " (" + std::to_string(data.size()) + " bytes)");
+  return r;
+}
+static std::wstring PickBatchFolder(HWND owner) {
+  BROWSEINFOW bi = {};
+  bi.hwndOwner = owner ? owner : g_hwnd;
+  bi.lpszTitle = L"选择导出文件夹 / Choose export folder";
+  bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+  LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+  if (!pidl) return L"";
+  wchar_t buf[MAX_PATH] = {0};
+  bool ok = SHGetPathFromIDListW(pidl, buf) != FALSE;
+  CoTaskMemFree(pidl);
+  return ok ? std::wstring(buf) : L"";
+}
+static void BatchHistorySave(const std::string& s) {
+  std::string name = JsonStrAfterDecoded(s, "\"name\":");
+  std::string date = JsonStrAfterDecoded(s, "\"date\":");
+  std::string data = JsonStrAfterDecoded(s, "\"data\":");
+  std::wstring wdate = Utf8ToWide(date);
+  bool dateOk = BatchDateOk(wdate);
+  if (!dateOk) {
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t b[16];
+    swprintf_s(b, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    wdate = b;
+  }
+  std::wstring path;
+  BatchEnsureDir(BatchHistRoot());
+  bool ok = BatchWriteFile(Join(BatchHistRoot(), wdate), Utf8ToWide(name), data, &path);
+  LogMsg(std::string("[batch] history save ") + (ok ? "ok: " : "failed: ") +
+         (ok ? WideToUtf8(path) : WideToUtf8(wdate) + "/" + name));
+  PostToPage(std::string("{\"type\":\"batchHistSaved\",\"ok\":") +
+             (ok ? "true" : "false") + ",\"date\":" + JsonQuote(WideToUtf8(wdate)) +
+             ",\"name\":" + JsonQuote(name) + "}");
+}
+static void BatchHistoryList() {
+  std::wstring root = BatchHistRoot();
+  std::string items;
+  int count = 0;
+  std::vector<std::wstring> dates;
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+      if (fd.cFileName[0] == L'.') continue;
+      dates.push_back(fd.cFileName);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  }
+  std::sort(dates.begin(), dates.end());
+  for (size_t di = dates.size(); di-- > 0 && count < 600;) {
+    const std::wstring& d = dates[di];
+    std::wstring dir = Join(root, d);
+    HANDLE hf = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) continue;
+    do {
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+      std::wstring fn = fd.cFileName;
+      size_t dot = fn.find_last_of(L'.');
+      std::wstring ext;
+      if (dot != std::wstring::npos) {
+        ext = fn.substr(dot);
+        for (auto& c : ext) c = (wchar_t)towlower(c);
+      }
+      if (ext != L".tsv" && ext != L".sgf") continue;         bool analyzed = false;
+      int rule = -1;
+      std::string head = BatchReadSmall(Join(dir, fn), 4096);
+      if (ext == L".tsv") {
+        analyzed = head.find("已分析") != std::string::npos ||
+                   head.find("Analyzed") != std::string::npos;
+      } else {
+        if (head.find("RU[Renju]") != std::string::npos) rule = 2;
+        else if (head.find("RU[Overline]") != std::string::npos ||
+                 head.find("RU[Long]") != std::string::npos) rule = 1;
+        else if (head.find("RU[") != std::string::npos) rule = 0;
+      }
+                  std::string src, group;
+      size_t sp = head.find("#METER_SRC:"), gp = head.find("#METER_FILE:");
+      if (sp != std::string::npos) {
+        sp += 11;
+        size_t e = head.find_first_of("\r\n", sp);
+        src = head.substr(sp, e == std::string::npos ? std::string::npos : e - sp);
+        if (src != "trainer" && src != "review" && src != "code") src.clear();
+      }
+      if (gp != std::string::npos) {
+        gp += 12;
+        size_t e = head.find_first_of("\r\n", gp);
+        group = head.substr(gp, e == std::string::npos ? std::string::npos : e - gp);
+        while (!group.empty() && group[group.size()-1] == ' ') group.resize(group.size()-1);
+      }
+      if (count) items += ",";
+      items += "{\"date\":" + JsonQuote(WideToUtf8(d)) +
+               ",\"name\":" + JsonQuote(WideToUtf8(fn)) +
+               ",\"analyzed\":" + (analyzed ? "true" : "false") +
+               ",\"sgf\":" + (ext == L".sgf" ? "true" : "false") +
+               ",\"rule\":" + std::to_string(rule) +
+               ",\"src\":" + JsonQuote(src) + ",\"file\":" + JsonQuote(group) + "}";
+      count++;
+      if (count >= 600) break;
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+  }
+  PostToPage("{\"type\":\"batchHistList\",\"items\":[" + items + "]}");
+  LogMsg("[batch] history list n=" + std::to_string(count));
+}
+static void BatchHistoryRead(const std::string& s) {
+  std::string date = JsonStrAfterDecoded(s, "\"date\":");
+  std::string name = JsonStrAfterDecoded(s, "\"name\":");
+  std::wstring wdate = Utf8ToWide(date);
+  if (!BatchDateOk(wdate)) {       LogMsg("[batch] history read rejected: bad date");
+    PostToPage("{\"type\":\"batchHistText\",\"date\":" + JsonQuote(date) +
+               ",\"name\":" + JsonQuote(name) + ",\"text\":\"\"}");
+    return;
+  }
+  std::wstring path = Join(Join(BatchHistRoot(), wdate), BatchSafeName(Utf8ToWide(name)));
+  std::string txt = BatchReadSmall(path, 60u * 1024u);
+  PostToPage("{\"type\":\"batchHistText\",\"date\":" + JsonQuote(date) +
+             ",\"name\":" + JsonQuote(name) + ",\"text\":" + JsonQuote(txt) + "}");
+}
+static void BatchHistoryDelete(const std::string& s) {
+  std::string date = JsonStrAfterDecoded(s, "\"date\":");
+  std::string name = JsonStrAfterDecoded(s, "\"name\":");
+  std::wstring wdate = Utf8ToWide(date);
+  bool dateOk = BatchDateOk(wdate);
+  std::wstring path = dateOk
+      ? Join(Join(BatchHistRoot(), wdate), BatchSafeName(Utf8ToWide(name)))
+      : std::wstring();
+  bool ok = dateOk && !path.empty() && DeleteFileW(path.c_str()) != FALSE;
+  PostToPage(std::string("{\"type\":\"batchHistDeleted\",\"ok\":") + (ok ? "true" : "false") +
+             ",\"date\":" + JsonQuote(date) + ",\"name\":" + JsonQuote(name) + "}");
+  LogMsg(std::string("[batch] history delete ") + (ok ? "ok" : "failed") + ": " + WideToUtf8(path));
+}
+
+static bool WriteUtf8NoBom(const std::wstring& path, const std::string& data) {
+  FILE* f = _wfopen(path.c_str(), L"wb");
+  if (!f) return false;
+  size_t n = fwrite(data.data(), 1, data.size(), f);
+  fclose(f);
+  return n == data.size();
+}
+static void SaveSgfFromPage(const std::string& s, HWND owner) {
+  std::string name = JsonStrAfterDecoded(s, "\"name\":");
+  std::string data = JsonStrAfterDecoded(s, "\"data\":");
+  bool wantMap = s.find("\"map\":true") != std::string::npos;
+    bool quiet = s.find("\"quiet\":true") != std::string::npos;
+    bool onlyMap = s.find("\"onlyMap\":true") != std::string::npos;
+  if (quiet || onlyMap) wantMap = true;
+  if (name.empty()) name = "gomoku.sgf";
+  if (name.size() < 4 || _stricmp(name.c_str() + name.size() - 4, ".sgf") != 0) name += ".sgf";
+  if (data.empty()) {
+    PostToPage("{\"type\":\"sgfSaved\",\"ok\":false,\"name\":" + JsonQuote(name) + "}");
+    return;
+  }
+  std::string mapped;
+  if (wantMap) {
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t wdate[16], base[96];
+    swprintf_s(wdate, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    swprintf_s(base, L"Trainer-%04d-%02d-%02d-%02d%02d",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    std::wstring dir = Join(BatchHistRoot(), wdate);
+    BatchEnsureDir(BatchHistRoot());
+    BatchEnsureDir(dir);
+    if (quiet && !onlyMap && !name.empty()) {
+            std::wstring wname = Utf8ToWide(name);
+      if (wname.find(L'/') == std::wstring::npos) {
+        std::wstring cand = Join(dir, BatchSafeName(wname));
+        if (WriteUtf8NoBom(cand, data)) mapped = WideToUtf8(BatchSafeName(wname));
+      }
+    }
+    if (mapped.empty()) {
+      for (int n = 1; n < 1000; n++) {
+        wchar_t fn[160];
+        if (n == 1) swprintf_s(fn, L"%s.sgf", base);
+        else swprintf_s(fn, L"%s(%d).sgf", base, n);
+        std::wstring cand = Join(dir, fn);
+        if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        if (WriteUtf8NoBom(cand, data)) mapped = WideToUtf8(fn);
+        break;
+      }
+    }
+    LogMsg("[sgf] mapped trainer history: " + mapped);
+  }
+  std::wstring path;
+  char tv[1024] = {0};
+  DWORD tn = GetEnvironmentVariableA("GB_TEST_SAVE_SGF", tv, sizeof(tv));
+  if (quiet || onlyMap) {
+      } else if (tn > 0 && tn < sizeof(tv)) path = Utf8ToWide(tv);
+  else path = PickSavePathAs(Utf8ToWide(name), owner,
+                             L"SGF 棋谱 (*.sgf)\0*.sgf\0所有文件 (*.*)\0*.*\0",
+                             L"sgf", L"保存 SGF 棋谱 / Save SGF");
+  bool saved = false;
+  if (!path.empty()) {
+    saved = WriteUtf8NoBom(path, data);
+    LogMsg(std::string("[sgf] saved: ") + (saved ? "ok " : "failed ") + WideToUtf8(path));
+  } else if (!quiet && !onlyMap) {
+    LogMsg("[sgf] save dialog cancelled by user");
+  }
+  PostToPage(std::string("{\"type\":\"sgfSaved\",\"ok\":") +
+             ((saved || !mapped.empty()) ? "true" : "false") +
+             ",\"name\":" + JsonQuote(name) +
+             ",\"mapped\":" + JsonQuote(mapped) + "}");
+}
+
+static void SaveJsonFromPage(const std::string& s, HWND owner) {
+  std::string name = JsonStrAfterDecoded(s, "\"name\":");
+  std::string data = JsonStrAfterDecoded(s, "\"data\":");
+  if (name.empty()) name = "puzzles.json";
+  std::wstring path = PickSavePathAs(Utf8ToWide(name), owner,
+                                     L"JSON 题库 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0",
+                                     L"json", L"导出题库 JSON / Export puzzle JSON");
+  bool ok = false;
+  if (!path.empty()) ok = WriteUtf8NoBom(path, data);
+  LogMsg(std::string("[json] export ") + (ok ? "ok: " : "failed/cancelled: ") + WideToUtf8(path));
+  PostToPage(std::string("{\"type\":\"jsonSaved\",\"ok\":") + (ok ? "true" : "false") +
+             ",\"path\":" + JsonQuote(WideToUtf8(path)) + "}");
+}
 static void GdiplusEnsure() {
   static bool done = false;
   if (!done) {
@@ -847,10 +1851,18 @@ static int VsDpi() {
 }
 static int VsS(int v) { return (int)((double)v * VsDpi() / 96.0 + 0.5); }
 
+#ifdef GB_REVIEW_APP
+
+static const int kMainMinCssW = 980;    
+static const int kMainMinCssH = 620;    
+static const int kMainDefCssW = 1360;   
+static const int kMainDefCssH = 900;    
+#else
 static const int kMainMinCssW = 680;    
 static const int kMainMinCssH = 600;    
 static const int kMainDefCssW = 1280;   
 static const int kMainDefCssH = 820;    
+#endif
 static const int kVisMinCssW  = 840;    
 static const int kVisMinCssH  = 660;
 
@@ -911,9 +1923,9 @@ enum { VSEL_NONE = 0, VSEL_MOVE, VSEL_L, VSEL_R, VSEL_T, VSEL_B,
 static bool VselLoadAuto() {
   wchar_t path[MAX_PATH] = { 0 };
   if (!GetEnvironmentVariableW(L"APPDATA", path, MAX_PATH)) return true;
-  std::wstring p = std::wstring(path) + L"\Meter Gomoku";
+  std::wstring p = std::wstring(path) + L"\\Meter Gomoku";
   CreateDirectoryW(p.c_str(), nullptr);
-  std::wstring f = p + L"\vsel-auto.cfg";
+  std::wstring f = p + L"\\vsel-auto.cfg";
   FILE* fp = _wfopen(f.c_str(), L"r");
   if (!fp) return true;
   int v = 1;
@@ -924,9 +1936,9 @@ static bool VselLoadAuto() {
 static void VselSaveAuto(bool on) {
   wchar_t path[MAX_PATH] = { 0 };
   if (!GetEnvironmentVariableW(L"APPDATA", path, MAX_PATH)) return;
-  std::wstring p = std::wstring(path) + L"\Meter Gomoku";
+  std::wstring p = std::wstring(path) + L"\\Meter Gomoku";
   CreateDirectoryW(p.c_str(), nullptr);
-  std::wstring f = p + L"\vsel-auto.cfg";
+  std::wstring f = p + L"\\vsel-auto.cfg";
   FILE* fp = _wfopen(f.c_str(), L"w");
   if (!fp) return;
   fprintf(fp, "%d", on ? 1 : 0);
@@ -1176,7 +2188,7 @@ static void VselPaint(HWND h) {
   ReleaseDC(nullptr, sdc);
 }
 
-static bool VselAutoFindRect(RECT& br, double& step);
+static bool VselAutoFindRect(HWND h, RECT& br, double& step);
 static void VselShot(HWND h) {
   RECT wr;
   GetWindowRect(h, &wr);
@@ -1188,7 +2200,7 @@ static void VselShot(HWND h) {
   if (rc.right - rc.left < VSEL_MIN_BOARD || rc.bottom - rc.top < VSEL_MIN_BOARD) {
     RECT br;
     double step = 0;
-    if (VselAutoFindRect(br, step)) {
+    if (VselAutoFindRect(h, br, step)) {
       double sp = step > 0 ? step : (double)(br.right - br.left) / 14.0;
       int pad = (int)(sp * 0.6 + 0.5);
       if (pad < 6) pad = 6;
@@ -1211,7 +2223,7 @@ static std::wstring FindVisionExe();
 
 static bool VisionScanImage(const unsigned char* img, int len, std::string& out);
 static bool VisionRecognize(const unsigned char* img, int len, int size, bool nosnap,
-                            std::string& out);
+                            const std::string& recogJson, std::string& out);
 
 static bool VselScanRect(const std::string& s, RECT& out, double& stepOut) {
   stepOut = 0;
@@ -1259,57 +2271,83 @@ static bool VselScanRect(const std::string& s, RECT& out, double& stepOut) {
   return true;
 }
 
-static bool VselAutoFindRect(RECT& br, double& step) {
+static std::atomic<int> g_visRcGray(50);        static std::atomic<int> g_visRcBlackOff(96);    static std::atomic<int> g_visRcWhiteOff(96);    static std::atomic<int> g_visRcBlackPct(33);    static std::atomic<int> g_visRcWhitePct(33);    
+static std::wstring VisRecogPrefFile() {
+  wchar_t tmp[MAX_PATH] = { 0 };
+  GetTempPathW(MAX_PATH, tmp);
+  return Join(std::wstring(tmp), L"GomokuTrainer.visrecog");
+}
+
+static void ClampVisRecog(int& gray, int& blackOff, int& whiteOff, int& blackPct, int& whitePct) {
+  auto clamp = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+  gray     = clamp(gray, 0, 255);
+  blackOff = clamp(blackOff, 0, 255);
+  whiteOff = clamp(whiteOff, 0, 255);
+  blackPct = clamp(blackPct, 0, 100);
+  whitePct = clamp(whitePct, 0, 100);
+}
+
+static std::string VisRecogJson() {
+  char b[192];
+  snprintf(b, sizeof(b),
+           "{\"gray_offset\":%d,\"black_offset\":%d,\"white_offset\":%d,"
+           "\"black_percent\":%d,\"white_percent\":%d}",
+           g_visRcGray.load(), g_visRcBlackOff.load(), g_visRcWhiteOff.load(),
+           g_visRcBlackPct.load(), g_visRcWhitePct.load());
+  return std::string(b);
+}
+
+static void LoadVisRecogPrefs() {
+  FILE* f = _wfopen(VisRecogPrefFile().c_str(), L"rb");
+  if (!f) return;
+  char buf[64] = { 0 };
+  size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+  fclose(f);
+  int gr = 50, bo = 96, wo = 96, bp = 33, wp = 33;
+  if (n == 0 || sscanf(buf, "%d|%d|%d|%d|%d", &gr, &bo, &wo, &bp, &wp) < 5) return;
+  ClampVisRecog(gr, bo, wo, bp, wp);
+  g_visRcGray.store(gr);
+  g_visRcBlackOff.store(bo);
+  g_visRcWhiteOff.store(wo);
+  g_visRcBlackPct.store(bp);
+  g_visRcWhitePct.store(wp);
+  LogMsg("[vis] loaded recog params: " + VisRecogJson());
+}
+
+static void SaveVisRecogPrefs() {
+  std::string line = std::to_string(g_visRcGray.load()) + "|" +
+                     std::to_string(g_visRcBlackOff.load()) + "|" +
+                     std::to_string(g_visRcWhiteOff.load()) + "|" +
+                     std::to_string(g_visRcBlackPct.load()) + "|" +
+                     std::to_string(g_visRcWhitePct.load());
+  FILE* f = _wfopen(VisRecogPrefFile().c_str(), L"wb");
+  if (!f) return;
+  fwrite(line.data(), 1, line.size(), f);
+  fclose(f);
+}
+
+static bool VisionScanScreen(const std::string& body, std::string& out);   
+static bool VselAutoFindRect(HWND h, RECT& br, double& step) {
   int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-  int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-  RECT rc = { vx, vy, vx + vw, vy + vh };
-  std::vector<unsigned char> png = CaptureRectPng(rc);
-  if (png.empty()) return false;
-  std::string out;
-  if (!VisionScanImage(png.data(), (int)png.size(), out)) {
-    std::wstring exe = FindVisionExe();
-    if (exe.empty()) return false;
-    wchar_t tmp[MAX_PATH] = { 0 };
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring imgPath = Join(std::wstring(tmp),
-                                L"gbvis-snap-" + std::to_wstring(GetCurrentProcessId()) + L".png");
-    {
-      FILE* f = _wfopen(imgPath.c_str(), L"wb");
-      if (!f) return false;
-      fwrite(png.data(), 1, png.size(), f);
-      fclose(f);
-    }
-    std::wstring cmd = L"\"" + exe + L"\" --scan-image \"" + imgPath + L"\"";
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(0);
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
-    HANDLE rd = nullptr, wr = nullptr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) { DeleteFileW(imgPath.c_str()); return false; }
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = wr; si.hStdError = wr;
-    PROCESS_INFORMATION pi = {};
-    std::wstring cwd = exe.substr(0, exe.find_last_of(L"\\/"));
-    BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW, nullptr, cwd.c_str(), &si, &pi);
-    CloseHandle(wr);
-    if (!ok) { CloseHandle(rd); DeleteFileW(imgPath.c_str()); return false; }
-    CloseHandle(pi.hThread);
-    if (g_job) AssignProcessToJobObject(g_job, pi.hProcess);
-    ApplyVisionAffinity(pi.hProcess);
-    BoostVisionPriority(pi.hProcess);
-    ChildTrack(pi.hProcess);
-    char buf[4096];
-    DWORD n = 0;
-    while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n > 0) out.append(buf, n);
-    CloseHandle(rd);
-    if (WaitForSingleObject(pi.hProcess, 15000) != WAIT_OBJECT_0)
-      TerminateProcess(pi.hProcess, 1);
-    CloseHandle(pi.hProcess);
-    DeleteFileW(imgPath.c_str());
+  std::string body = std::string("{\"size\":15,\"algo\":\"sync\",\"recog\":") + VisRecogJson();
+  if (h) {
+    RECT wr;
+    GetWindowRect(h, &wr);
+    body += ",\"exclude\":[{\"x\":" + std::to_string(wr.left) +
+            ",\"y\":" + std::to_string(wr.top) +
+            ",\"w\":" + std::to_string((long long)(wr.right - wr.left)) +
+            ",\"h\":" + std::to_string(VSEL_TITLE_H) + "}]";
   }
-  if (!VselScanRect(out, br, step)) return false;
+  body += "}";
+  std::string out;
+  if (!VisionScanScreen(body, out)) {
+    LogMsg("[vis] auto find: vision scan unavailable (fast lane only)");
+    return false;
+  }
+  if (!VselScanRect(out, br, step)) {
+    LogMsg("[vis] auto find: no board in scan reply");
+    return false;
+  }
   br.left += vx; br.right += vx; br.top += vy; br.bottom += vy;
   return true;
 }
@@ -1319,7 +2357,8 @@ static void VselAutoScan(HWND h) {
   std::thread([h] {
     RECT br;
     double step = 0;
-    if (VselAutoFindRect(br, step)) {
+    bool got = VselAutoFindRect(h, br, step);
+    if (got) {
       g_vselStep = step;
       RECT* rp = new RECT(br);
       if (!PostMessageW(h, VSEL_WM_SNAP, 0, (LPARAM)rp)) delete rp;
@@ -1584,11 +2623,6 @@ static int VisionScanPort() {
 
 static bool VisionServiceUp(int idx);
 
-// ★★ 2026-10-17（用户：「识别速度到后期会变得相当慢……挤占视觉线路」）：
-//   优先级现状 = WebView2 渲染 HIGH / 引擎 ABOVE_NORMAL / **视觉 NORMAL**。
-//   引擎 12 线程满核搜索时，NORMAL 的识别进程排在最后 —— 越到中后盘思考越久越明显。
-//   视觉是交互实时任务（一次识别几百 ms），抬到 HIGH 让它插队做完；引擎只在这一瞬
-//   少一个核，整体 nps 影响 < 10%，远小于识别卡顿的体感损失。
 static void BoostVisionPriority(HANDLE h) {
   if (!h) return;
   if (SetPriorityClass(h, HIGH_PRIORITY_CLASS))
@@ -1649,9 +2683,7 @@ static void EnsureVisionServer() {
       envPinned = true;
       SetEnvironmentVariableA("GB_RECOG_PORT", std::to_string(VisionRecogPort()).c_str());
       SetEnvironmentVariableA("GB_SCAN_PORT", std::to_string(VisionScanPort()).c_str());
-      // ★ 2026-10-13：识别进程去 HTTP —— 明确把它钉成 0（即使将来有人给 spawn 加了
-      //   --scan/--recognize 单角色旗标，本应用的识别进程也**永远是纯管道、零 TCP**）。
-      SetEnvironmentVariableA("GB_VISION_HTTP", "0");
+                  SetEnvironmentVariableA("GB_VISION_HTTP", "0");
       SetEnvironmentVariableA("GB_PARENT_PID", std::to_string(GetCurrentProcessId()).c_str());
     }
   }
@@ -1691,6 +2723,10 @@ static void PrewarmVisionServiceAsync() {
   bool expect = false;
   if (!g_visPrewarmStarted.compare_exchange_strong(expect, true)) return;
   std::thread([] {
+            for (int i = 0; i < 60; ++i) {
+      if (!g_running.load()) return;
+      Sleep(100);
+    }
     EnsureVisionServer();
     for (int i = 0; i < 40; ++i) {                        
       if (VisionServiceUp(0) && VisionServiceUp(1)) {
@@ -1867,11 +2903,13 @@ static bool VisionScanImage(const unsigned char* img, int len, std::string& out)
 }
 
 static bool VisionRecognize(const unsigned char* img, int len, int size, bool nosnap,
-                            std::string& out) {
+                            const std::string& recogJson, std::string& out) {
   if (len <= 0) return false;
   EnsureVisionServer();
+        std::string recog = recogJson.empty() ? VisRecogJson() : recogJson;
   std::string extra = std::string("{\"size\":") + std::to_string(size) +
-                      (nosnap ? ",\"nosnap\":true" : "") + "}";
+                      (nosnap ? ",\"nosnap\":true" : "") +
+                      ",\"algo\":\"sync\",\"recog\":" + recog + "}";
   return VisPipeCall(0, VISOP_RECOGNIZE, img, len, extra, out);
 }
 
@@ -1915,6 +2953,11 @@ static bool VisScanCall(const std::string& body, std::string& out) {
   if (ok) out = std::move(resp);
   LeaveCriticalSection(&c.cs);
   return ok;
+}
+
+static bool VisionScanScreen(const std::string& body, std::string& out) {
+        EnsureVisionServer();
+  return VisScanCall(body, out);
 }
 
 static bool VisionServiceUp(int idx) {
@@ -1963,6 +3006,45 @@ static void OpenImageFromPage(const std::string& s) {
          " bytes), hinst=" + std::to_string((long long)(INT_PTR)r));
 }
 
+static int VisCountArrObjs(const std::string& s, const char* key) {
+  size_t p = s.find(key);
+  if (p == std::string::npos) return -1;
+  p = s.find('[', p);
+  if (p == std::string::npos) return -1;
+  size_t q = s.find(']', p);
+  if (q == std::string::npos) return -1;
+  int n = 0;
+  for (size_t i = p; i < q; ++i) if (s[i] == '{') ++n;
+  return n;
+}
+
+static std::string VisResultSummary(const std::string& js) {
+  std::string out = " found=";
+  out += (js.find("\"found\": true") != std::string::npos ||
+          js.find("\"found\":true") != std::string::npos) ? "1" : "0";
+  out += " black=" + std::to_string(VisCountArrObjs(js, "\"black\""));
+  out += " white=" + std::to_string(VisCountArrObjs(js, "\"white\""));
+  std::string rd = JsonStrAfter(js, "\"reader\":");
+  if (!rd.empty()) out += " reader=" + rd;
+  if (js.find("\"sync_relaxed\"") != std::string::npos) {
+    out += " relax=";
+    std::string rb = JsonStrAfter(js, "\"sync_relax_black\":");
+    std::string rw = JsonStrAfter(js, "\"sync_relax_white\":");
+    out += rb.empty() ? "-" : rb;
+    out += "/";
+    out += rw.empty() ? "-" : rw;
+  }
+  if (js.find("\"sync_fallback\"") != std::string::npos) {
+    std::string fbv = JsonStrAfter(js, "\"sync_fallback\":");
+    out += " fallback=" + (fbv.empty() ? std::string("1") : fbv);
+  }
+  if (out.find("found=0") != std::string::npos) {
+    std::string why = JsonStrAfter(js, "\"reason\":");
+    if (!why.empty()) out += " reason=" + why;
+  }
+  return out;
+}
+
 static void RunVisionForVis(std::string req) {
   std::string mode = JsonStrAfter(req, "\"mode\":");
   std::string data = JsonStrAfter(req, "\"data\":");
@@ -1975,6 +3057,24 @@ static void RunVisionForVis(std::string req) {
     ++i;
   }
   if (mode != "scan") mode = "image";
+
+          int rcGray     = JsonIntAfter(req, "\"gray_offset\":");
+  int rcBlackOff = JsonIntAfter(req, "\"black_offset\":");
+  int rcWhiteOff = JsonIntAfter(req, "\"white_offset\":");
+  int rcBlackPct = JsonIntAfter(req, "\"black_percent\":");
+  int rcWhitePct = JsonIntAfter(req, "\"white_percent\":");
+  if (rcGray < 0)     rcGray     = g_visRcGray.load();
+  if (rcBlackOff < 0) rcBlackOff = g_visRcBlackOff.load();
+  if (rcWhiteOff < 0) rcWhiteOff = g_visRcWhiteOff.load();
+  if (rcBlackPct < 0) rcBlackPct = g_visRcBlackPct.load();
+  if (rcWhitePct < 0) rcWhitePct = g_visRcWhitePct.load();
+  ClampVisRecog(rcGray, rcBlackOff, rcWhiteOff, rcBlackPct, rcWhitePct);
+  std::string recogJson = std::string("{\"gray_offset\":") + std::to_string(rcGray) +
+      ",\"black_offset\":" + std::to_string(rcBlackOff) +
+      ",\"white_offset\":" + std::to_string(rcWhiteOff) +
+      ",\"black_percent\":" + std::to_string(rcBlackPct) +
+      ",\"white_percent\":" + std::to_string(rcWhitePct) + "}";
+
   LogMsg("[vis] recognize requested (mode=" + mode + ", payload=" +
          std::to_string(data.size()) + " chars)");
   auto fail = [&](const char* why) {
@@ -2000,15 +3100,13 @@ static void RunVisionForVis(std::string req) {
     std::string js;
     bool ok = false;
     if (!visUseTest) {
-      // ★ 2026-10-13：识别进程已**去 HTTP**，这里走的就是纯命名管道 + 共享内存
-      //   （VisPipeCall ⇒ \\.\pipe\GomokuVision.<role>.<port>），没有任何 TCP。
-      if (mode == "scan")
+                  if (mode == "scan")
         ok = VisionScanImage(bytes.data(), (int)bytes.size(), js);
       else
-        ok = VisionRecognize(bytes.data(), (int)bytes.size(), boardSize, skipSnap, js);
+        ok = VisionRecognize(bytes.data(), (int)bytes.size(), boardSize, skipSnap, recogJson, js);
       if (ok) {
         LogMsg("[vis] recognize ok (" + std::to_string(js.size()) +
-               " bytes, mode=" + mode + ", via named pipe)");
+               " bytes, mode=" + mode + ", via named pipe)" + VisResultSummary(js));
         PostToVisPageSoon("{\"type\":\"visResult\",\"mode\":\"" + mode +
                           (seq.empty() ? "" : "\",\"seq\":" + seq) +
                           "\",\"result\":" + js + "}");
@@ -2033,10 +3131,16 @@ static void RunVisionForVis(std::string req) {
     fclose(f);
   }
   
+      std::wstring syncArgs;
+  if (mode != "scan") {
+    syncArgs = L" --algo sync --recog " +
+               Utf8ToWide(std::to_string(rcGray) + "," + std::to_string(rcBlackOff) + "," +
+                          std::to_string(rcWhiteOff) + "," + std::to_string(rcBlackPct) + "," +
+                          std::to_string(rcWhitePct));
+  }
   std::wstring cmd = L"\"" + exe + L"\" " +
                      (mode == "scan" ? L"--scan-image" : L"--recognize-image") +
-                     L" \"" + imgPath + L"\"" +
-                     (skipSnap ? L" --nosnap" : L"");
+                     L" \"" + imgPath + L"\"" + (skipSnap ? L" --nosnap" : L"") + syncArgs;
   std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(0);
 
   SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
@@ -2074,7 +3178,8 @@ static void RunVisionForVis(std::string req) {
   while (!out.empty() && (unsigned char)out.front() <= ' ') out.erase(0, 1);
   while (!out.empty() && (unsigned char)out.back() <= ' ') out.pop_back();
   if (out.empty() || out[0] != '{') { fail("no recognizer output"); return; }
-  LogMsg("[vis] recognize ok (" + std::to_string(out.size()) + " bytes, mode=" + mode + ")");
+  LogMsg("[vis] recognize ok (" + std::to_string(out.size()) + " bytes, mode=" + mode + ")" +
+         VisResultSummary(out));
   PostToVisPageSoon("{\"type\":\"visResult\",\"mode\":\"" + mode +
                     (seq.empty() ? "" : "\",\"seq\":" + seq) +
                     "\",\"result\":" + out + "}");
@@ -2090,6 +3195,21 @@ static std::wstring ReadClipboardText() {
   }
   CloseClipboard();
   return out;
+}
+static bool g_clipWatchOn = false;
+static int g_clipWatchTarget = 0;   static DWORD g_clipWatchSeq = 0;
+static std::wstring g_clipWatchLast;
+static void StartClipWatch(int target) {
+  if (!g_hwnd || !IsWindow(g_hwnd)) return;
+  g_clipWatchOn = true;
+  g_clipWatchTarget = target;
+  g_clipWatchSeq = GetClipboardSequenceNumber();
+  g_clipWatchLast = ReadClipboardText();
+  SetTimer(g_hwnd, kMainTimerClipWatch, 250, nullptr);
+}
+static void StopClipWatch() {
+  g_clipWatchOn = false;
+  if (g_hwnd && IsWindow(g_hwnd)) KillTimer(g_hwnd, kMainTimerClipWatch);
 }
 static bool WriteClipboardText(const std::wstring& s) {
   if (!OpenClipboard(g_hwnd)) return false;
@@ -2114,8 +3234,6 @@ static int        g_hashMB = 0;
 
 static int        g_linkCfgSeen = 0;
 
-// ★ 2026-10-17：**启动时缓存**。任何后续的亲和性/Job 限制都不许再影响这个值 ——
-//   否则「钉核 → 核心数变小 → 下拉上限变小 → 用户偏好被夹」这条链会反复出现。
 static int CpuCount() {
   static const int cached = [] {
     SYSTEM_INFO si; GetNativeSystemInfo(&si);
@@ -2123,20 +3241,17 @@ static int CpuCount() {
   }();
   return cached > 0 ? cached : 4;
 }
-// 下拉上限 = 本机逻辑核 - 保留核（留给 WebView2 渲染 / 识图 / sub·fwd 车道）。
+static int PhysCoreCount();   
 static int ThreadsMax() {
-  int n = CpuCount();
-  int sub = (n >= 16) ? 4 : ((n >= 8) ? 2 : 1);
-  int t = n - sub;
+  int phys = PhysCoreCount();
+  int n    = CpuCount();
+  if (n < 1) n = 1;
+  int t = (phys >= 2) ? phys : ((n >= 8) ? n - 2 : n - 1);
   if (t < 1) t = 1;
+  if (t > n) t = n;
   return t;
 }
-// ★ 2026-10-16（用户：「速度和深度远不如 4.39」「智力不算高」）：首启默认 = **下拉上限**。
-//   v4.39 的口径就是 `S.cores = maxT`（本机 16 逻辑核 ⇒ 12 线程）；后来一段版本把工厂默认
-//   改成「一半核」并被 save() 固化进 localStorage ⇒ **所有老用户**都只跑一半线程（6 个），
-//   引擎明明加载成功、nps/深度却只有 4.39 的一半。这里与 ThreadsMax() 同口径；界面 host
-//   消息与 CalcFullThreads() 的自动档共用同一个值（默认口径只在宿主，界面不自带默认）。
-//   **勿改回「一半核」**。
+
 static int ThreadsDefault() {
   int t = ThreadsMax();
   if (t < 1) t = 1;
@@ -2157,6 +3272,39 @@ static int MemAvailMB() {
   if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys > 0)
     return (int)(ms.ullAvailPhys / (1024ull * 1024ull));
   return MemTotalMB() / 2;
+}
+
+static std::string CpuVendor() {
+  HKEY hk = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                    L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                    0, KEY_READ, &hk) != ERROR_SUCCESS || !hk)
+    return "";
+  wchar_t buf[64] = {0};
+  DWORD sz = sizeof(buf), ty = 0;
+  LONG r = RegQueryValueExW(hk, L"VendorIdentifier", nullptr, &ty, (LPBYTE)buf, &sz);
+  RegCloseKey(hk);
+  if (r != ERROR_SUCCESS || ty != REG_SZ) return "";
+  return WideToUtf8(buf);
+}
+
+static bool HasHybridCores() {
+  DWORD len = 0;
+  if (!GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len) || !len) return false;
+  std::vector<char> buf(len);
+  if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+          (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf.data(), &len)) return false;
+  DWORD o = 0;
+  bool perf = false, eff = false;
+  while (o < len) {
+    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX pi =
+        (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf.data() + o);
+    if (pi->Relationship == RelationProcessorCore) {
+      if (pi->Processor.EfficiencyClass == 0) perf = true; else eff = true;
+    }
+    o += pi->Size;
+  }
+  return perf && eff;
 }
 
 static std::string CpuName() {
@@ -2212,8 +3360,7 @@ struct CpuSplitInfo {
   std::string why;                                  
 };
 
-// ★ 2026-10-17：提前声明（CpuSplit 要按「当前用户线程数」算掩码）
-static std::atomic<int> g_usrThreads{0};             // 用户线程偏好（0=自动=满核）
+static std::atomic<int> g_usrThreads{0};             
 
 static int PopCountPtr(DWORD_PTR v) {
   int n = 0;
@@ -2222,13 +3369,7 @@ static int PopCountPtr(DWORD_PTR v) {
 }
 
 static const CpuSplitInfo& CpuSplit() {
-  // ★★ 2026-10-17：掩码按「当前用户线程数」**重算**（不是进程级一次定死）。
-  //   用户把线程从 12 调到 8，视觉就应多拿 4 个逻辑核 —— 这是「空余的才给识别」
-  //   这句话的字面实现：引擎要几个核就给几个，剩下的全归识别。
-  // ★★ 固定按 ThreadsMax() 算（**不随用户当前线程数变**）：掩码必须在进程生命周期内一致，
-  //   否则「引擎 spawn 时用一套掩码、宿主 pin 时又用另一套」→ 两组重叠，反而互相抢核。
-  //   用户把线程调小时，引擎线程少、掩码不变，视觉的核依旧独占 —— 识别不会变慢。
-  int needWanted = ThreadsMax();
+              int needWanted = ThreadsMax();
   static std::mutex csMu;
   static CpuSplitInfo cache;
   static int cachedNeed = -1;
@@ -2238,11 +3379,7 @@ static const CpuSplitInfo& CpuSplit() {
   cache = [needWanted] {
     CpuSplitInfo inf;
     
-    // ★★ 2026-10-17（用户：「为视觉引擎开一些没用到的核心，识别速度永远不会变慢」）：
-    //   **默认启用**核隔离 —— 识别进程钉在「引擎线程上限之外」的物理核上，
-    //   引擎 12 线程占 12 个逻辑核，识别独占剩下 4 个 ⇒ 搜索再久也挤不到识别。
-    //   关闭方式：GB_CPU_SPLIT=0（或排障开关 GB_NO_CPU_SPLIT=1）。
-    char on[4] = {0};
+                    char on[4] = {0};
     bool want = true;
     if (GetEnvironmentVariableA("GB_CPU_SPLIT", on, sizeof(on)) > 0 && on[0] == '0') want = false;
     if (!want) {
@@ -2257,7 +3394,8 @@ static const CpuSplitInfo& CpuSplit() {
       return inf;
     }
     
-    std::vector<DWORD_PTR> groups;
+                        struct CoreGrp { DWORD_PTR mask; int eff; };
+    std::vector<CoreGrp> groups;
     DWORD len = 0;
     if (!GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len) &&
         GetLastError() != ERROR_INSUFFICIENT_BUFFER) len = 0;
@@ -2275,7 +3413,8 @@ static const CpuSplitInfo& CpuSplit() {
               inf.why = "多处理器组（>64 逻辑核）";
               return inf;
             }
-            groups.push_back((DWORD_PTR)pi->Processor.GroupMask[0].Mask);
+            groups.push_back({ (DWORD_PTR)pi->Processor.GroupMask[0].Mask,
+                               (int)pi->Processor.EfficiencyClass });
           }
           o += pi->Size;
         }
@@ -2289,35 +3428,26 @@ static const CpuSplitInfo& CpuSplit() {
     }
     inf.physCores = n;
     if (n < 3) { inf.why = "物理核不足 3 个"; return inf; }
-    // ★★ 2026-10-17 二次修正（用户：「用户选了 8 个线程，系统里还有十多条线程，把空余的
-    //   分几个给视觉，不要耽搁正式的线程」）：上一版按 2/3 分**物理核**，本机只给引擎
-    //   6 个物理核（12 逻辑），比全核少 2 个物理核 —— 实测 nps 明显下降。
-    //   正确口径：引擎优先拿「每个物理核的第 1 个逻辑 CPU(primary)」，N 个搜索线程各占
-    //   一个物理核、互不共享执行单元；线程上限之外的空闲逻辑 CPU（超线程兄弟 + 多余核）
-    //   才归识别。引擎可用逻辑核**永远 ≥ 线程上限**，一个正式线程都不耽搁。
-    int need = needWanted;                    // 由外层按「当前用户线程数」决定
-    if (need < 1) need = 1;
-    if (need > (int)CpuCount() - 2) {         // 核太少，切了也没富余
-      inf.why = "逻辑核不足（引擎上限 " + std::to_string(need) + " / 共 " +
+    std::stable_sort(groups.begin(), groups.end(),
+                     [](const CoreGrp& a, const CoreGrp& b) { return a.eff < b.eff; });
+                            int need = needWanted;                        if (need < 1) need = 1;
+    if (need > (int)CpuCount() - 1) {               inf.why = "逻辑核不足（引擎上限 " + std::to_string(need) + " / 共 " +
                 std::to_string(CpuCount()) + "）";
       return inf;
     }
     DWORD_PTR all = 0, em = 0;
-    for (int i = 0; i < n; ++i) all |= groups[i];
-    for (int i = 0; i < n; ++i) {              // 1) 每物理核 1 个 primary
-      DWORD_PTR g = groups[i];
+    for (int i = 0; i < n; ++i) all |= groups[i].mask;
+    for (int i = 0; i < n; ++i) {                    DWORD_PTR g = groups[i].mask;
       if (g) em |= (g & (~g + 1));
     }
     int have = PopCountPtr(em);
-    for (int i = 0; i < n && have < need; ++i) {   // 2) 不够补超线程兄弟
-      DWORD_PTR rest = groups[i] & ~em;
+    for (int i = 0; i < n && have < need; ++i) {         DWORD_PTR rest = groups[i].mask & ~em;
       while (rest && have < need) {
         DWORD_PTR low = rest & (~rest + 1);
         em |= low; rest &= ~low; ++have;
       }
     }
-    DWORD_PTR vm = all & ~em;                  // 3) 其余全归识别
-    inf.engMask = em; inf.visMask = vm;
+    DWORD_PTR vm = all & ~em;                      inf.engMask = em; inf.visMask = vm;
     inf.engCPUs = PopCountPtr(em); inf.visCPUs = PopCountPtr(vm);
     inf.engCores = inf.engCPUs; inf.visCores = inf.visCPUs;
     inf.active = (em != 0 && vm != 0 && inf.engCPUs >= need && inf.visCPUs >= 1);
@@ -2346,7 +3476,6 @@ static void LogCpuSplitOnce() {
   LogMsg(b);
 }
 
-// 引擎不钉核 ⇒ 预算按全部逻辑核算（0 = 不限制），线程上限仍由 ThreadsMax() 管
 static int EngThreadCPUs() { return 0; }
 
 static std::string CpuSplitStatusJson() {
@@ -2360,19 +3489,10 @@ static std::string CpuSplitStatusJson() {
 
 static bool ApplyEngineAffinity(HANDLE h) {
   if (!h) return false;
-  // ★★ 2026-10-17 实测结论（用户：「速度上变慢了，切核逻辑有点错了」）：
-  //   **引擎不许钉核**。实测 12 线程钉到 0x55FF 只有 1.9~2.3M nps，全核 3.0M
-  //   （−30%）—— 钉核把 8 个物理核硬拆成「前 4 核双线程 + 后 4 核单线程」，
-  //   超线程争用 + Rapfi 自己的拓扑感知都受损。正确做法：
-  //   引擎留在**全部逻辑核**上自由调度（ABOVE_NORMAL），只把识别进程钉在富余核
-  //   并抬到 HIGH —— 识别有自己的专属核，引擎一个核都不少。
-  const CpuSplitInfo& c = CpuSplit();
+            const CpuSplitInfo& c = CpuSplit();
   if (!c.active) return false;
   LogCpuSplitOnce();
-  // ★★ 关键：子进程会**继承父进程的亲和性**，而宿主已经被 CpuSplitPinHost() 钉在
-  //   识别组（4 逻辑核）。若这里什么也不做，引擎就在那 4 个核上跑 10 个线程
-  //   —— 实测 556K nps（本该 2.4M+）。所以必须**显式解回全部逻辑核**。
-  SYSTEM_INFO si; GetNativeSystemInfo(&si);
+                  SYSTEM_INFO si; GetNativeSystemInfo(&si);
   DWORD_PTR all = (DWORD_PTR)si.dwActiveProcessorMask;
   if (!SetProcessAffinityMask(h, all)) {
     LogMsg("[cpu] 引擎解钉失败 err=" + std::to_string(GetLastError()));
@@ -2397,12 +3517,7 @@ static bool ApplyVisionAffinity(HANDLE h) {
 
 static std::atomic<bool> g_hostPinned{ false };
 static void CpuSplitPinHost() {
-  // ★★ 2026-10-17（「选 1 就触发一连串 bug」的真凶）：**宿主绝对不能钉核**。
-  //   钉了之后 GetNativeSystemInfo()/GetLogicalProcessorInformationEx() 只返回
-  //   亲和性内的 4 个逻辑核 ⇒ host 消息变成 cpu=4 / threadsMax=3 / memMB=4096(兜底)
-  //   ⇒ 页面下拉上限缩成 3，用户选的线程数被反复夹取改写（看起来就是「改了又恢复」）。
-  //   只钉识别进程就够了（它才是要被保护的一方）。
-  const CpuSplitInfo& c = CpuSplit();
+            const CpuSplitInfo& c = CpuSplit();
   if (!c.active) return;
   LogCpuSplitOnce();
   LogMsg("[cpu] 宿主不钉核（保持系统探测准确），识别独占 " + std::to_string(c.visCPUs) + " 逻辑核");
@@ -2433,14 +3548,6 @@ static LONG RegDword(HKEY root, const wchar_t* sub, const wchar_t* val, DWORD& o
   return r;
 }
 
-// ★ 2026-10-16（性能）：渲染进程**保持 HIGH_PRIORITY_CLASS**。
-//   实测教训（勿改）：把它降到 NORMAL 之后，页面**全程沉默** —— 宿主能 serve 出 calc.html /
-//   calc.css / calc.js，但渲染进程再没有任何后续请求、也收不到 {type:'ready'}
-//   （日志只有 `main page still silent ... re-navigating`），UI 本身是好的（同一份 calc.js
-//   解密后在无头 Edge 里 readySent=true / 零异常）。也就是说：这里给的不只是「优先权」，
-//   降到 NORMAL 会把 WebView2 渲染进程变成实质不可用。
-//   给搜索线程让路的正确做法是**抬引擎**（spawn 后 ABOVE_NORMAL_PRIORITY_CLASS），
-//   而不是压渲染进程。
 static void BoostWebViewPriority() {
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   if (snap == INVALID_HANDLE_VALUE) return;
@@ -2468,7 +3575,7 @@ static void HttpHistoryServer() {
   WSADATA wsd;
   if (WSAStartup(MAKEWORD(2, 2), &wsd) != 0) { LogMsg("[inbox] WSAStartup failed"); return; }
   SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (ls == INVALID_SOCKET) return;
+  if (ls == INVALID_SOCKET) { WSACleanup(); return; }
   int one = 1;
   setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
   sockaddr_in addr = {};
@@ -2478,17 +3585,21 @@ static void HttpHistoryServer() {
   if (bind(ls, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(ls, 8) != 0) {
     LogMsg("[inbox] :8972 bind/listen failed (port busy?)");
     closesocket(ls);
+    WSACleanup();
     return;
   }
   LogMsg("[inbox] history endpoint listening on http://127.0.0.1:8972/history");
+  const size_t kMaxBody = 2u * 1024u * 1024u;
   while (g_running.load()) {
     SOCKET cs = accept(ls, nullptr, nullptr);
     if (cs == INVALID_SOCKET) break;
+    DWORD rcvTo = 5000;
+    setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcvTo, sizeof(rcvTo));
     std::string req;
     char buf[4096];
     int n = recv(cs, buf, sizeof(buf) - 1, 0);
     if (n > 0) { buf[n] = 0; req = buf; }
-    
+
     size_t he = req.find("\r\n\r\n");
     std::string body;
     if (he != std::string::npos) body = req.substr(he + 4);
@@ -2497,16 +3608,20 @@ static void HttpHistoryServer() {
       std::string low = req;
       for (auto& c : low) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
       size_t p = low.find("content-length:");
-      if (p != std::string::npos) cl = (size_t)atoi(low.c_str() + p + 15);
+      if (p != std::string::npos) cl = (size_t)strtoull(low.c_str() + p + 15, nullptr, 10);
     }
-    while (cl != std::string::npos && body.size() < cl) {
+    bool tooBig = (cl != std::string::npos && cl > kMaxBody);
+    while (!tooBig && cl != std::string::npos && body.size() < cl) {
       int k = recv(cs, buf, sizeof(buf) - 1, 0);
       if (k <= 0) break;
-      buf[k] = 0; body += buf;
+      body.append(buf, (size_t)k);
+      if (body.size() > kMaxBody) { tooBig = true; break; }
     }
     std::string resp;
-    if (req.rfind("POST", 0) == 0 && !body.empty()) {
-      
+    if (tooBig) {
+      LogMsg("[inbox] HTTP /history rejected: body too large");
+      resp = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    } else if (req.rfind("POST /history", 0) == 0 && !body.empty()) {
       std::string msg = "{\"type\":\"historyInbox\",\"text\":";
       msg += JsonQuote(body);
       msg += "}";
@@ -2533,1073 +3648,6 @@ static void HttpHistoryServer() {
   WSACleanup();
 }
 
-static void SendAll(SOCKET cs, const char* p, int n) {
-  while (n > 0) {
-    int k = send(cs, p, n, 0);
-    if (k <= 0) return;
-    p += k; n -= k;
-  }
-}
-
-static std::string NativeEngineRouteJson(const std::string& route, const std::string& query,
-                                         const std::string& reqBody);
-namespace nativeeng {
-
-static const int LANE_COUNT = 3;
-
-struct Engine {
-  HANDLE    hProcess = nullptr;    
-  HANDLE    hStdin    = nullptr;
-  HANDLE    hStdout   = nullptr;   
-  std::mutex mu;                   
-  std::mutex spawnMu;              
-  std::deque<std::string> lines;   
-  uint64_t  seq       = 0;         
-  uint64_t  dropped   = 0;         
-  std::atomic<bool> alive{false};  
-  std::atomic<int>  gen{0};        
-};
-
-static Engine      g_eng[LANE_COUNT];
-static std::string g_laneName[LANE_COUNT] = {"main", "sub", "fwd"};
-
-// ★★ 2026-10-15（用户：「资源调度、引擎实例创建、CPU亲和、内存分配、Rapfi调用逻辑，
-//     全部放在 C++；JS（WebView2前端）只负责：界面展示、接收用户配置、下发指令、展示结果」
-//   ＋「增强引擎的单发通道接近满核的逻辑……单 Rapfi 引擎高效变体 + 多线程协同搜索同一
-//     博弈树，共享大分区置换表，让计算变得更纯粹，搜索得更深，智力更高」）：
-//   引擎资源计划（线程数 / 哈希 KB / 占主切换）从页面 JS（engine-ai.js）整体下沉到宿主。
-//   JS 只在命令批次上附 res 意图（t: full|plan / h: claim|keep + busy 忙碌名单 = 事实），
-//   具体数字由本文件按「用户配置 + 本机引擎核预算(CpuSplit) + 物理 RAM」计算，并以
-//   INFO 指令前置到同一批次写出（顺序与旧 JS 实现等价：先资源、后搜索指令，单次写入）。
-//   引擎实例创建 / 变体冒烟降档 / CPU 亲和 / Job 对象本来就在本文件 —— 至此 Rapfi 的
-//   全部资源面都在 C++。主车道 = 单一 Rapfi 高效变体 + 满核多线程 + 大共享置换表，
-//   在同一棵博弈树上协同搜索；sub/fwd 让核让内存（64MB 待机档），计算更纯粹、更深。
-static std::mutex g_resMu;
-static int g_laneThreads[LANE_COUNT] = {0, 0, 0};   // 各车道当前 THREAD_NUM（0=未设定）
-static int g_laneHashKB[LANE_COUNT]  = {0, 0, 0};   // 各车道当前 HASH_SIZE KB
-static int g_hashOwner = 0;                          // 占主车道（默认 main）
-static std::atomic<int> g_usrHashMB{0};              // 用户哈希偏好 MB（0=自动）
-
-static void Write(int idx, const std::string& text);   // 定义在本文件下方（管道写入）
-
-static const int kHashFloorKB = 65536;               // 64MB 待机档（与旧 JS HASH_FLOOR_KB 一致）
-
-static int ResEngCoreBudget() {
-  int c = EngThreadCPUs();                           // 引擎核组（CpuSplit 启用时）
-  if (c <= 0) {
-    SYSTEM_INFO si = {};
-    GetSystemInfo(&si);
-    c = (int)si.dwNumberOfProcessors;
-  }
-  return c > 0 ? c : 1;
-}
-
-static long long ResTotalPhysKB() {
-  MEMORYSTATUSEX ms = {};
-  ms.dwLength = sizeof(ms);
-  if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys > 0)
-    return (long long)(ms.ullTotalPhys / 1024);
-  return 8LL * 1024 * 1024;                          // 探测失败按 8GB 兜底
-}
-
-// 满核线程数。★★ 2026-10-17（用户：「把可选线程数最小改成 2」）：**最小 2**。
-//   1 线程时引擎 + worker 反复重启、各层「最小 2」夹取互相打架，用户实测会触发一串问题；
-//   界面下拉也同步从 2 起（MIN_THREADS），旧存档里的 1 启动时自动抬到 2。
-//   0 = 自动 = 引擎核预算全开（下拉上限口径）。
-static int CalcFullThreads() {
-  int cores = ResEngCoreBudget();
-  int usr = g_usrThreads.load();
-  if (usr >= 2) return std::min(usr, cores);
-  // ★ 2026-10-16：自动档（界面还没发 engineConfig）也走「下拉上限」口径 —— 与 ThreadsDefault()
-  //   及 v4.39 的 `mainT = engBudget()-1` 一致；仍受引擎核预算 cores 夹取（CpuSplit 核组）。
-  return std::max(1, std::min(ThreadsMax(), cores));
-}
-
-// 共享大分区置换表：用户选择 x2、每核 ≥128MB 兜底、自动档 = RAM/4；硬上限 6GB，
-// 且永不超过 min(80% RAM, RAM - 2GB 系统预留) —— 与旧 JS hashBudgetKB 逐条等价。
-static int CalcHashFullKB() {
-  const long long kHashCapKB = 6291456LL;
-  long long memKB = ResTotalPhysKB();
-  long long ramCap = std::max(262144LL,
-      std::min((long long)(memKB * 0.8), memKB - 2097152LL));
-  int usrT = g_usrThreads.load();
-  int cores = std::max(1, usrT >= 2 ? usrT : ResEngCoreBudget());
-  int usrKB = g_usrHashMB.load() * 1024;
-  long long want;
-  if (usrKB > 0)
-    want = std::max(65536LL, std::min(kHashCapKB, (long long)usrKB)); // user choice as-is
-  else
-    want = 524288LL;   // factory default: 512MB (still clamped by ramCap)
-  return (int)std::min(want, ramCap);
-}
-
-// 由忙碌名单（页面事实）计算并落盘本车道资源计划，返回需要前置到本批次的 INFO 指令；
-// claim 时其他**不忙碌**车道直接降 64MB 待机档（与旧 JS claimHash 语义一致）。
-// 调用方必须已持有 g_resMu。
-static std::string ResPlanCmdsLocked(int idx, int resT, int resH,
-                                     const std::vector<std::string>& busyNames) {
-  std::string pre;
-  auto isBusy = [&](int o) {
-    for (const std::string& n : busyNames) if (n == g_laneName[o]) return true;
-    return false;
-  };
-  if (resT == 1) {                                   // full：单发通道满核
-    int want = CalcFullThreads();
-    if (want != g_laneThreads[idx]) {
-      g_laneThreads[idx] = want;
-      pre += "INFO THREAD_NUM " + std::to_string(want) + "\n";
-    }
-  } else if (resT == 2) {                            // plan：核预算 - 忙碌车道占用（接近满核）
-    int busyT = 0;
-    for (int o = 0; o < LANE_COUNT; ++o)
-      if (o != idx && isBusy(o)) busyT += std::max(1, g_laneThreads[o]);
-    int want = std::max(1, ResEngCoreBudget() - busyT);
-    if (want != g_laneThreads[idx]) {
-      g_laneThreads[idx] = want;
-      pre += "INFO THREAD_NUM " + std::to_string(want) + "\n";
-    }
-  }
-  if (resH == 1) {                                   // claim：本车道占全量大表
-    g_hashOwner = idx;
-    int fullH = CalcHashFullKB();
-    if (fullH != g_laneHashKB[idx]) {
-      g_laneHashKB[idx] = fullH;
-      pre += "INFO HASH_SIZE " + std::to_string(fullH) + "\n";
-    }
-    for (int o = 0; o < LANE_COUNT; ++o) {
-      if (o == idx || !g_eng[o].alive.load() || isBusy(o)) continue;
-      if (g_laneHashKB[o] != kHashFloorKB) {
-        g_laneHashKB[o] = kHashFloorKB;
-        Write(o, "INFO HASH_SIZE " + std::to_string(kHashFloorKB));
-      }
-    }
-  }
-  return pre;
-}
-
-// engineConfig（用户在界面改线程/哈希）到达：存偏好 + 全量再分配（C++ 资源面入口）。
-static void ResyncResPlans();                // 定义在本块下方
-static void SetUserPrefs(int threads, int hashMB) {
-  g_usrThreads.store(threads > 0 ? threads : 0);
-  g_usrHashMB.store(hashMB > 0 ? hashMB : 0);
-  // Persist user engine prefs (single source of truth). Page localStorage is unreliable:
-  // Chromium commits DOMStorage lazily (~5s) while we terminate the WebView2 child on exit,
-  // so the write is lost (observed: set 5 -> restart read back 3). engineConfig reaches the
-  // host synchronously, so writing here fixes the root cause.
-  SaveEnginePrefs(threads, hashMB);
-  ResyncResPlans();
-}
-
-// HTTP 控制面（bridge.js 连线页）资源意图入口：计算并返回需前置的 INFO 指令。
-static std::string ResPreCmds(int idx, int resT, int resH,
-                              const std::vector<std::string>& busyNames) {
-  if (idx < 0) return "";
-  std::lock_guard<std::mutex> lk(g_resMu);
-  return ResPlanCmdsLocked(idx, resT, resH, busyNames);
-}
-
-// 引擎配置变更（engineConfig）后的全量再分配：占主全量、其余待机
-//（与旧 JS applyHashBudget 语义一致）。线程偏好变化同样即时生效到占主车道。
-static void ResyncResPlans() {
-  std::lock_guard<std::mutex> lk(g_resMu);
-  int fullH = CalcHashFullKB();
-  int fullT = CalcFullThreads();
-  for (int o = 0; o < LANE_COUNT; ++o) {
-    if (!g_eng[o].alive.load()) continue;
-    int wantH = (o == g_hashOwner) ? fullH : kHashFloorKB;
-    int wantT = (o == g_hashOwner) ? fullT : g_laneThreads[o];
-    if (g_laneHashKB[o] != wantH) {
-      g_laneHashKB[o] = wantH;
-      Write(o, "INFO HASH_SIZE " + std::to_string(wantH));
-    }
-    if (o == g_hashOwner && wantT != g_laneThreads[o]) {
-      g_laneThreads[o] = wantT;
-      Write(o, "INFO THREAD_NUM " + std::to_string(wantT));
-    }
-  }
-  LogMsg("[engine] 资源再分配(C++): prefs threads=" + std::to_string(g_usrThreads.load()) +
-         " hashMB=" + std::to_string(g_usrHashMB.load()) +
-         " -> owner=" + g_laneName[g_hashOwner] +
-         " THREAD_NUM=" + std::to_string(fullT) + " HASH_SIZE=" + std::to_string(fullH) + "KB");
-}
-
-// 开机资源计划：spawn 成功后立即写入（实测 Rapfi 接受 INFO 先于 START）。
-// main = 满核 + 全量大表（单一 Rapfi 变体多线程协同搜索同一博弈树）；
-// sub/fwd = 1 线程 + 64MB 待机（让核让内存，主车道才算得纯粹）。
-static void BootResPlan(int idx) {
-  std::lock_guard<std::mutex> lk(g_resMu);
-  bool isMain = (idx == 0);
-  int wantT = isMain ? CalcFullThreads() : 1;
-  int wantH = isMain ? CalcHashFullKB() : kHashFloorKB;
-  g_laneThreads[idx] = wantT;
-  g_laneHashKB[idx]  = wantH;
-  if (isMain) g_hashOwner = 0;
-  std::string cmds;
-  // ★ 2026-10-16（用户：「还是会经常触发引擎连不上」「智力不算高」）：
-  //   **应用级引擎配置必须随每一次 spawn 重发**。这三条 + START 以前只由页面在引导阶段
-  //   发一次；引擎一旦重启（崩溃、页面 reset、宿主 WriteEnsured 按需 spawn —— 后者在
-  //   「页面还没启动/引导失败」时也会走到），页面并不知道要补发，引擎就退回 config.toml /
-  //   内建默认：CAUTION_FACTOR 没了、SHOW_DETAIL 没了（本页面的输出解析依赖 detail 行
-  //   ⇒ 直接表现为「没有着法 / 引擎连不上」），而 START 没了时棋盘尺寸也是未定义态。
-  //   放在 spawn 路径 = 单一真相，任何重启后自动恢复，不依赖页面记性。
-  cmds += "START 15\n";
-  cmds += "INFO THREAD_NUM " + std::to_string(wantT) + "\n";
-  cmds += "INFO HASH_SIZE " + std::to_string(wantH) + "\n";
-  cmds += "INFO CAUTION_FACTOR 3\n";
-  cmds += "INFO STRENGTH 100\n";
-  // Unified SHOW_DETAIL=3 (link window sent 2, main window 3). It only widens the detail
-  // output (live PV / REALTIME BEST) and is strength-neutral; both windows now match.
-  cmds += "INFO SHOW_DETAIL 3\n";
-  Write(idx, cmds);
-  LogMsg("[engine:" + g_laneName[idx] + "] 资源计划(C++): THREAD_NUM=" +
-         std::to_string(wantT) + " HASH_SIZE=" + std::to_string(wantH) + "KB" +
-         (isMain ? " (owner, 满核+共享大置换表)" : " (待机档)"));
-}
-
-static bool    g_probed  = false;   
-static bool    g_avail   = false;   
-
-static std::string g_diag;
-static std::string g_badVariant;
-static std::string g_variant;       
-static std::wstring g_dir;          
-
-static void EnsureJob() {
-  if (g_job) return;
-  g_job = CreateJobObjectW(nullptr, nullptr);
-  if (!g_job) return;
-  JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {};
-  jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-  if (!SetInformationJobObject(g_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
-    CloseHandle(g_job);
-    g_job = nullptr;
-  }
-}
-
-void CloseJobHandle() { if (g_job) { CloseHandle(g_job); g_job = nullptr; } }
-
-static void ShutdownAllEngines() {
-  for (int i = 0; i < LANE_COUNT; i++) {
-    Engine& e = g_eng[i];
-    std::lock_guard<std::mutex> lk(e.spawnMu);
-    if (!e.hProcess) {
-      if (e.hStdin) { CloseHandle(e.hStdin); e.hStdin = nullptr; }
-      continue;
-    }
-    if (e.hStdin) { CloseHandle(e.hStdin); e.hStdin = nullptr; }  
-    if (WaitForSingleObject(e.hProcess, 800) != WAIT_OBJECT_0)
-      TerminateProcess(e.hProcess, 0);
-    CloseHandle(e.hProcess);
-    e.hProcess = nullptr;
-  }
-  
-}
-
-static int LaneIndex(const std::string& name) {
-  for (int i = 0; i < LANE_COUNT; i++) if (g_laneName[i] == name) return i;
-  return -1;
-}
-
-struct CpuCaps {
-  bool sse = false, avx2 = false, avx512f = false, avx512vnni = false, avxvnni = false;
-};
-
-static CpuCaps CpuIdCaps() {
-  CpuCaps c;
-  c.sse = true;                                  
-  int r[4] = {0, 0, 0, 0};
-  __cpuidex(r, 0, 0);
-  if (r[0] < 1) return c;
-  __cpuidex(r, 1, 0);
-  bool osxsave = (r[2] & (1 << 27)) != 0;        
-  bool avxSup  = (r[2] & (1 << 28)) != 0;        
-  unsigned long long xcr0 = osxsave ? _xgetbv(0) : 0;
-  bool xmmYmm = osxsave && (xcr0 & 0x06) == 0x06;          
-  bool zmm    = osxsave && (xcr0 & 0xE6) == 0xE6;          
-  if (r[0] < 7) return c;
-  __cpuidex(r, 7, 0);
-  bool avx2bit = (r[1] >> 5) & 1;
-  bool f512 = (r[1] >> 16) & 1, dq = (r[1] >> 17) & 1, bw = (r[1] >> 30) & 1, vl = (r[1] >> 31) & 1;
-  bool v512 = (r[2] >> 11) & 1;                            
-  c.avx2       = avxSup && xmmYmm && avx2bit;
-  c.avx512f    = c.avx2 && zmm && f512 && dq && bw && vl;
-  c.avx512vnni = c.avx512f && v512;
-  __cpuidex(r, 7, 1);                                      
-  c.avxvnni    = c.avx2 && (((unsigned)r[0] >> 4) & 1) != 0;
-  return c;
-}
-
-static std::string CpuFingerprint() {
-  int r[4] = {0, 0, 0, 0};
-  __cpuidex(r, 0, 0);
-  unsigned vendor[3] = {(unsigned)r[1], (unsigned)r[3], (unsigned)r[2]};   
-  unsigned maxLeaf = (unsigned)r[0];
-  unsigned sig = 0, feat7 = 0, feat7c = 0, feat7_1 = 0;
-  if (maxLeaf >= 1) { __cpuidex(r, 1, 0); sig = (unsigned)r[0]; }          
-  if (maxLeaf >= 7) {
-    __cpuidex(r, 7, 0);
-    feat7 = (unsigned)r[1]; feat7c = (unsigned)r[2];
-    __cpuidex(r, 7, 1); feat7_1 = (unsigned)r[0];
-  }
-  SYSTEM_INFO si = {};
-  GetSystemInfo(&si);
-  char b[192];
-  snprintf(b, sizeof(b), "%08X%08X%08X-%08X-%08X%08X-%08X-%u",
-           vendor[0], vendor[1], vendor[2], sig, feat7, feat7c, feat7_1,
-           (unsigned)si.dwNumberOfProcessors);
-  return std::string(b);
-}
-
-static const char* kVariantOrder[] = {"avx512vnni", "avxvnni", "avx512", "avx2", "sse"};
-
-static bool VariantCpuOk(const std::string& v, const CpuCaps& c) {
-  if (v == "avx512vnni") return c.avx512vnni;
-  if (v == "avxvnni")    return c.avxvnni;
-  if (v == "avx512")     return c.avx512f;
-  if (v == "avx2")       return c.avx2;
-  return true;                                   
-}
-
-static bool SmokeVariantOk(const std::wstring& dir, const std::string& name) {
-  std::wstring exe = Join(dir, std::wstring(L"RapfiEngine-") + Utf8ToWide(name) + L".exe");
-  SECURITY_ATTRIBUTES sa = {};
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = TRUE;
-  HANDLE inR = nullptr, inW = nullptr, outR = nullptr, outW = nullptr;
-  if (!CreatePipe(&inR, &inW, &sa, 0)) return false;
-  if (!CreatePipe(&outR, &outW, &sa, 0)) { CloseHandle(inR); CloseHandle(inW); return false; }
-  SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
-  SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
-  STARTUPINFOW si = {};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = inR; si.hStdOutput = outW; si.hStdError = outW;
-  PROCESS_INFORMATION pi = {};
-  std::wstring cmd = L"\"" + exe + L"\"";
-  std::vector<wchar_t> cbuf(cmd.begin(), cmd.end());
-  cbuf.push_back(0);
-  if (!CreateProcessW(nullptr, cbuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                      nullptr, dir.c_str(), &si, &pi)) {
-    CloseHandle(inR); CloseHandle(inW); CloseHandle(outR); CloseHandle(outW);
-    return false;
-  }
-  CloseHandle(pi.hThread);
-  if (g_job) AssignProcessToJobObject(g_job, pi.hProcess);   
-  ChildTrack(pi.hProcess);                                   
-  CloseHandle(inR);                              
-  CloseHandle(outW);
-  const char* script =
-      "START 15\nINFO RULE 0\nINFO TIMEOUT_TURN 300\nINFO TIMEOUT_MATCH 5000\n"
-      "INFO TIME_LEFT 5000\nYXBOARD 7,7,1 7,8,2 DONE\nYXNBEST 1\n";
-  DWORD written = 0;
-  WriteFile(inW, script, (DWORD)strlen(script), &written, nullptr);
-  CloseHandle(inW);
-
-  bool sawMove = false;
-  std::string pending;
-  char rb[4096];
-  const DWORD t0 = GetTickCount();
-  while (GetTickCount() - t0 < 5000) {
-    DWORD avail = 0;
-    if (PeekNamedPipe(outR, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-      DWORD n = 0;
-      DWORD want = avail > (DWORD)sizeof(rb) ? (DWORD)sizeof(rb) : avail;
-      if (ReadFile(outR, rb, want, &n, nullptr) && n > 0) {
-        pending.append(rb, n);
-        size_t pos = 0;
-        while ((pos = pending.find('\n')) != std::string::npos) {
-          std::string line = pending.substr(0, pos);
-          pending.erase(0, pos + 1);
-          if (!line.empty() && line.back() == '\r') line.pop_back();
-          
-          if (line.size() <= 5 && line.find(',') != std::string::npos &&
-              line.find_first_not_of("0123456789,") == std::string::npos) sawMove = true;
-        }
-      }
-    }
-    DWORD code = 0;
-    if (GetExitCodeProcess(pi.hProcess, &code) && code != STILL_ACTIVE) {
-      TerminateProcess(pi.hProcess, 0);
-      CloseHandle(pi.hProcess);
-      CloseHandle(outR);
-      return sawMove && code == 0;                 
-    }
-    if (sawMove) break;
-    Sleep(40);
-  }
-  DWORD code = 0;
-  GetExitCodeProcess(pi.hProcess, &code);
-  if (code == STILL_ACTIVE) TerminateProcess(pi.hProcess, 0);
-  CloseHandle(pi.hProcess);
-  CloseHandle(outR);
-  return sawMove && (code == 0 || code == STILL_ACTIVE);
-}
-
-static void Probe() {
-  if (g_probed) return;
-  g_probed = true;
-  std::wstring dir = Join(ExeDir(), L"rapfi-native");
-  if (!FileExists(Join(dir, L"config.toml"))) {
-    LogMsg("[engine] rapfi-native/config.toml 不存在 → 走页面内 WASM（纯训练器版才带原生引擎）");
-    return;
-  }
-  g_dir = dir;
-  EnsureJob();   
-                 
-  CpuCaps caps = CpuIdCaps();
-  LogMsg("[engine] cpuid: avx2=" + std::string(caps.avx2 ? "1" : "0") +
-         " avx512f=" + std::string(caps.avx512f ? "1" : "0") +
-         " avx512vnni=" + std::string(caps.avx512vnni ? "1" : "0") +
-         " avxvnni=" + std::string(caps.avxvnni ? "1" : "0"));
-
-  {
-    FILE* f = _wfopen(Join(dir, L".variant-ok").c_str(), L"rb");
-    if (f) {
-      char buf[256] = {0};
-      size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-      fclose(f);
-      std::string cached(buf, n);
-      while (!cached.empty() && (cached.back() == '\n' || cached.back() == '\r')) cached.pop_back();
-      
-      std::string v = cached, fp;
-      {
-        size_t sp = cached.find(' ');
-        if (sp != std::string::npos) { v = cached.substr(0, sp); fp = cached.substr(sp + 1); }
-      }
-      if (!fp.empty() && fp == CpuFingerprint() &&
-          FileExists(Join(dir, std::wstring(L"RapfiEngine-") + Utf8ToWide(v) + L".exe")) &&
-          VariantCpuOk(v, caps)) {          
-        g_variant = v;
-        g_avail = true;
-        LogMsg("[engine] 原生 Rapfi 可用（沿用本机上次的变体）：variant=" + g_variant);
-        return;
-      }
-      if (!v.empty())
-        LogMsg("[engine] .variant-ok 与本机 CPU 不匹配（换机器/拷目录）→ 作废，重新探测");
-    }
-  }
-
-  std::string firstOk;                            
-  for (const char* v : kVariantOrder) {
-    if (!FileExists(Join(dir, std::wstring(L"RapfiEngine-") + Utf8ToWide(v) + L".exe"))) continue;
-    if (v == g_badVariant) continue;          
-    if (!VariantCpuOk(v, caps)) continue;
-    if (firstOk.empty()) firstOk = v;
-    if (SmokeVariantOk(dir, v)) { g_variant = v; break; }
-    LogMsg("[engine] variant=" + std::string(v) + " 冒烟失败（多半是 CPU 实际不支持该指令集）→ 降一档");
-  }
-  if (g_variant.empty()) {
-    
-    g_variant = firstOk;
-    if (g_variant.empty() && FileExists(Join(dir, L"RapfiEngine-sse.exe"))) g_variant = "sse";
-  }
-  if (g_variant.empty()) {
-    g_diag = "rapfi-native/ 里没有可在本机运行的引擎 exe（文件缺失或 CPU 不支持）→ 已回退网页引擎";
-    LogMsg("[engine] rapfi-native/ 里没有可用引擎 exe → 走 WASM");
-    return;
-  }
-  g_avail = true;
-  {
-    FILE* f = _wfopen(Join(dir, L".variant-ok").c_str(), L"wb");   
-    if (f) {
-      std::string rec = g_variant + " " + CpuFingerprint();   
-      fwrite(rec.data(), 1, rec.size(), f);
-      fclose(f);
-    }
-  }
-  LogMsg("[engine] 原生 Rapfi 可用：variant=" + g_variant + " dir=" + WideToUtf8(dir));
-}
-
-static bool Available() {
-  Probe();
-  return g_avail;
-}
-
-static void ReaderThread(int idx, HANDLE out, int myGen) {
-  Engine& e = g_eng[idx];
-  std::string pending;
-  char buf[8192];
-  for (;;) {
-    DWORD n = 0;
-    if (!ReadFile(out, buf, sizeof(buf), &n, nullptr) || n == 0) break;
-    pending.append(buf, n);
-    size_t pos;
-    while ((pos = pending.find('\n')) != std::string::npos) {
-      std::string line = pending.substr(0, pos);
-      pending.erase(0, pos + 1);
-      if (!line.empty() && line.back() == '\r') line.pop_back();
-      if (line.rfind("ERROR", 0) == 0) LogMsg("[engine:" + g_laneName[idx] + "] " + line);
-      // ★ 2026-10-16：连线会话诊断 —— 记录 main 车道全部非空行，核对页面解析器与引擎输出格式
-      else if (g_engineOutToLink.load() && idx == 0 && !line.empty()) {
-        static DWORD s_lastResLog = 0;
-        DWORD nowMs = GetTickCount();
-        if (nowMs - s_lastResLog >= 150) {
-          s_lastResLog = nowMs;
-          std::string vis = line.substr(0, 150);
-          LogMsg("[engine:" + g_laneName[idx] + "] out: " + vis);
-        }
-      }
-      std::lock_guard<std::mutex> lk(e.mu);
-      
-      if (e.lines.size() >= 40000) { e.lines.pop_front(); e.dropped++; }
-      e.lines.push_back(line);
-      e.seq++;
-    }
-    RequestEngineFlush();                            
-  }
-  CloseHandle(out);                                  
-  if (e.gen.load() != myGen) return;                 
-  {
-    std::lock_guard<std::mutex> lk(e.mu);
-    e.alive = false;
-    e.lines.push_back("");         
-    e.seq++;
-  }
-  RequestEngineFlush();   // push alive=false so the page detects the crash and revives
-  
-  DWORD code = 0;
-  if (e.hProcess && GetExitCodeProcess(e.hProcess, &code) && code != 0) {
-    std::string d;
-    bool downgrade = false;
-    if (code == 0xC000001D)      { d = "引擎非法指令退出（本机 CPU 不支持该变体指令集）→ 已自动降档"; downgrade = true; }
-    else if (code == 0xC0000135 || code == 0xC0000139) {
-      d = "引擎缺少运行库（请安装 Microsoft Visual C++ Redistributable x64）"; downgrade = true; }
-    else if (code == 0xC0000005) { d = "引擎被安全软件拦截或文件损坏（请把 rapfi-native 加入白名单）"; }
-    else { char b[64]; snprintf(b, sizeof(b), "引擎异常退出 code=0x%08lX", (unsigned long)code); d = b; }
-    g_diag = d;
-    LogMsg("[engine:" + g_laneName[idx] + "] " + d);
-    if (downgrade) {
-      if (!g_variant.empty()) g_badVariant = g_variant;   
-      g_variant.clear(); g_probed = false; g_avail = false;
-      DeleteFileW(Join(g_dir, L".variant-ok").c_str());   
-      LogMsg("[engine] 变体已降档，下次启动引擎时将重挑可用 ISA");
-      
-      CpuSplitUnpinHost();
-    }
-  }
-}
-
-static bool SpawnLocked(int idx) {
-  Engine& e = g_eng[idx];
-  
-  if (e.hProcess) { TerminateProcess(e.hProcess, 0); CloseHandle(e.hProcess); e.hProcess = nullptr; }
-  if (e.hStdin)   { CloseHandle(e.hStdin); e.hStdin = nullptr; }
-  e.hStdout = nullptr;                  
-  e.alive   = false;
-
-  std::wstring exe = Join(g_dir, std::wstring(L"RapfiEngine-") + Utf8ToWide(g_variant) + L".exe");
-
-  SECURITY_ATTRIBUTES sa = {};
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = TRUE;
-  HANDLE inR = nullptr, inW = nullptr, outR = nullptr, outW = nullptr;
-  if (!CreatePipe(&inR, &inW, &sa, 0)) return false;
-  if (!CreatePipe(&outR, &outW, &sa, 0)) { CloseHandle(inR); CloseHandle(inW); return false; }
-  SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
-  SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
-
-  STARTUPINFOW si = {};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = inR;
-  si.hStdOutput = outW;
-  si.hStdError = outW;              
-  PROCESS_INFORMATION pi = {};
-  std::wstring cmd = L"\"" + exe + L"\"";
-  std::vector<wchar_t> buf(cmd.begin(), cmd.end());
-  buf.push_back(0);
-  
-  BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE,
-                           CREATE_NO_WINDOW, nullptr, g_dir.c_str(), &si, &pi);
-  CloseHandle(inR);
-  CloseHandle(outW);
-  if (!ok) {
-    CloseHandle(inW); CloseHandle(outR);
-    DWORD ec = GetLastError();
-    g_diag = "启动引擎进程失败 err=" + std::to_string(ec) +
-             "（多为 rapfi-native 文件缺失、被杀软拦截或缺少 VC++ 运行库）";
-    LogMsg("[engine:" + g_laneName[idx] + "] spawn 失败 err=" + std::to_string(ec));
-    return false;
-  }
-  CloseHandle(pi.hThread);
-  if (g_job) AssignProcessToJobObject(g_job, pi.hProcess);   
-  
-  ApplyEngineAffinity(pi.hProcess);
-  // ★ 2026-10-16（性能）：引擎进程优先级必须**高于界面**。
-  //   之前只把 WebView2 渲染进程抬到 HIGH_PRIORITY_CLASS、引擎留在 NORMAL ——
-  //   多线程搜索时渲染进程（画盘、刷评估、滚曲线）会把搜索线程从核上挤下来，
-  //   线程数越多越明显（这是「线程加上去了、nps 上不去」最典型的一类）。现在反过来：
-  //   引擎 = ABOVE_NORMAL（比 NORMAL 高、又不像 HIGH 那样抢住整个系统），
-  //   WebView2 = NORMAL（见 BoostWebViewPriority）。ABOVE_NORMAL 随进程一起，
-  //   引擎被 kill 时自动消失，不留系统状态。
-  SetPriorityClass(pi.hProcess, ABOVE_NORMAL_PRIORITY_CLASS);
-  CpuSplitPinHost();
-  ChildTrack(pi.hProcess);           
-
-  e.hProcess = pi.hProcess;         
-  e.hStdin   = inW;
-  e.hStdout  = outR;
-  int myGen  = ++e.gen;             
-  {
-    std::lock_guard<std::mutex> lk(e.mu);
-    e.lines.clear(); e.seq = 0; e.dropped = 0;
-  }
-  e.alive = true;
-  std::thread(ReaderThread, idx, outR, myGen).detach();
-  BootResPlan(idx);
-  LogMsg("[engine:" + g_laneName[idx] + "] 已启动 " + WideToUtf8(exe) + " (gen=" + std::to_string(myGen) + ")");
-  return true;
-}
-
-static bool Spawn(int idx) {
-  std::lock_guard<std::mutex> lk(g_eng[idx].spawnMu);
-  return SpawnLocked(idx);
-}
-
-static bool Ensure(int idx) {
-  Probe();
-  if (!g_avail) return false;
-  std::lock_guard<std::mutex> lk(g_eng[idx].spawnMu);
-  if (g_eng[idx].alive.load()) return true;
-  return SpawnLocked(idx);
-}
-
-static void Write(int idx, const std::string& text) {
-  Engine& e = g_eng[idx];
-  if (!e.hStdin) return;
-  std::string s = text;
-  if (s.empty() || s.back() != '\n') s += "\n";
-  DWORD wr = 0;
-  if (!WriteFile(e.hStdin, s.data(), (DWORD)s.size(), &wr, nullptr))
-    LogMsg("[engine:" + g_laneName[idx] + "] write FAIL err=" + std::to_string(GetLastError()));
-}
-
-static bool WriteEnsured(int idx, const std::string& text) {
-  Probe();
-  if (!g_avail) return false;
-  Engine& e = g_eng[idx];
-  std::lock_guard<std::mutex> lk(e.spawnMu);
-  if (!e.alive.load() && !SpawnLocked(idx)) return false;
-  if (!e.hStdin) return false;
-  std::string s = text;
-  if (s.empty() || s.back() != '\n') s += "\n";
-  DWORD wr = 0;
-  if (!WriteFile(e.hStdin, s.data(), (DWORD)s.size(), &wr, nullptr)) {
-    LogMsg("[engine:" + g_laneName[idx] + "] writeEnsured FAIL err=" + std::to_string(GetLastError()));
-    return false;
-  }
-  return true;
-}
-
-static std::string Poll(int idx, uint64_t since) {
-  Engine& e = g_eng[idx];
-  std::string out = "{\"alive\":";
-  out += e.alive.load() ? "true" : "false";
-  out += ",\"dropped\":" + std::to_string(e.dropped);
-  out += ",\"lines\":[";
-  bool first = true;
-  std::lock_guard<std::mutex> lk(e.mu);
-  uint64_t start = since > e.seq ? 0 : since;
-  uint64_t base  = e.seq >= e.lines.size() ? e.seq - e.lines.size() : 0;
-  for (size_t i = 0; i < e.lines.size(); i++) {
-    uint64_t abs = base + i;
-    if (abs < start) continue;
-    if (!first) out += ",";
-    first = false;
-    out += JsonQuote(e.lines[i]);
-  }
-  out += "],\"seq\":" + std::to_string(e.seq);
-  if (!g_diag.empty()) out += ",\"diag\":" + JsonQuote(g_diag);   
-  out += "}";
-  return out;
-}
-
-static void ClearLaneLines() {
-  for (int i = 0; i < LANE_COUNT; i++) {
-    Engine& e = g_eng[i];
-    std::lock_guard<std::mutex> lk(e.mu);
-    e.lines.clear();
-  }
-}
-
-static bool FlushToPage() {
-  std::string out = "{\"type\":\"engineOut\",\"lanes\":[";
-  bool any = false, first = true;
-  size_t flushedLines = 0;
-  static std::string s_lastTail3;
-  for (int i = 0; i < LANE_COUNT; i++) {
-    Engine& e = g_eng[i];
-    std::vector<std::string> take;
-    uint64_t seq = 0, dropped = 0;
-    bool alive = e.alive.load();
-    {
-      std::lock_guard<std::mutex> lk(e.mu);
-      if (e.lines.empty()) continue;
-      size_t n = e.lines.size();
-      if (n > 800) n = 800;
-      take.assign(e.lines.begin(), e.lines.begin() + n);
-      e.lines.erase(e.lines.begin(), e.lines.begin() + n);
-      seq = e.seq; dropped = e.dropped;
-      flushedLines += n;
-      if (g_engineOutToLink.load() && !take.empty()) {
-        s_lastTail3.clear();
-        for (size_t z = take.size() > 3 ? take.size() - 3 : 0; z < take.size(); z++) {
-          s_lastTail3 += take[z]; s_lastTail3 += " | ";
-        }
-      }
-    }
-    if (!first) out += ",";
-    first = false;
-    out += "{\"lane\":" + JsonQuote(g_laneName[i]);
-    out += ",\"alive\":" + std::string(alive ? "true" : "false");
-    out += ",\"seq\":" + std::to_string(seq);
-    out += ",\"dropped\":" + std::to_string(dropped);
-    out += ",\"lines\":[";
-    for (size_t k = 0; k < take.size(); k++) {
-      if (k) out += ",";
-      out += JsonQuote(take[k]);
-    }
-    out += "]}";
-    any = true;
-  }
-  out += "]}";
-  if (!any) return false;
-  // ★ 2026-10-16：按连线会话路由 —— 连线期间投连线页（bridge.js 纯推送消费），
-  //   其余时间投主页面。lines 是排空语义（take 后 erase），同一帧只能投一个目标。
-  if (g_engineOutToLink.load()) {
-    static DWORD s_lastLinkPushLog = 0;
-    DWORD nowMs = GetTickCount();
-    if (nowMs - s_lastLinkPushLog >= 2000) {
-      s_lastLinkPushLog = nowMs;
-      LogMsg("[link] engineOut push -> link page (" + std::to_string(flushedLines) + " lines) [" + s_lastTail3 + "]");
-    }
-    PostToLinkPage(out);
-  }
-  else                          PostToPage(out);
-  return true;
-}
-
-static std::string HandlePageCmd(const std::string& op, int idx,
-                                 const std::vector<std::string>& cmds, int id,
-                                 int resT = 0, int resH = 0,
-                                 const std::vector<std::string>& busyNames = {}) {
-  bool ok = false;
-  // ★ 2026-10-16：status 是全局查询（页面发 lane=""），不依赖 lane 索引 ——
-  //   以前 idx<0 的门在前，status ack 恒为 ok=false（页面只认 available 所以无碍，
-  //   但日志口径混乱）。
-  if (op == "status")    ok = true;
-  else if (idx < 0)      ok = false;
-  else if (op == "cmd") {
-    std::string body;
-    // ★ 2026-10-15：资源计划前置（C++ 计算，见 g_resMu 块注释）。先算好并释放
-    //   g_resMu，再走 WriteEnsured（其内部 Ensure→SpawnLocked→BootResPlan 也会取
-    //   g_resMu，两把锁不可倒序嵌套）。
-    std::string pre;
-    if (g_avail && idx >= 0 && (resT != 0 || resH != 0)) {
-      std::lock_guard<std::mutex> lk(g_resMu);
-      pre = ResPlanCmdsLocked(idx, resT, resH, busyNames);
-    }
-    body += pre;
-    for (size_t i = 0; i < cmds.size(); i++) { body += cmds[i]; body += "\n"; }
-    ok = body.empty() || WriteEnsured(idx, body);
-  } else if (op == "ensure") ok = Ensure(idx);
-  else if (op == "reset")    ok = Spawn(idx);
-  std::string r = "{\"type\":\"engineAck\",\"id\":" + std::to_string(id);
-  r += ",\"op\":" + JsonQuote(op);
-  r += ",\"lane\":" + JsonQuote(idx >= 0 ? g_laneName[idx] : std::string(""));
-  r += ",\"ok\":" + std::string(ok ? "true" : "false");
-  r += ",\"alive\":" + std::string((idx >= 0 && g_eng[idx].alive.load()) ? "true" : "false");
-  
-  if (op == "status") r += ",\"status\":" + NativeEngineRouteJson("status", "", "");
-  r += "}";
-  return r;
-}
-
-}  
-
-static std::string NativeEngineRouteJson(const std::string& route, const std::string& query,
-                                         const std::string& reqBody) {
-  auto qget = [&](const char* key) -> std::string {
-    std::string k = std::string(key) + "=";
-    size_t p = query.find(k);
-    if (p == std::string::npos) return "";
-    size_t e2 = query.find('&', p);
-    return query.substr(p + k.size(), e2 == std::string::npos ? std::string::npos : e2 - (p + k.size()));
-  };
-  std::string lane = qget("lane");
-  int idx = lane.empty() ? 0 : nativeeng::LaneIndex(lane);
-  std::string payload;
-  if (route == "status") {
-    nativeeng::Probe();
-    MEMORYSTATUSEX ms = {}; ms.dwLength = sizeof(ms);
-    GlobalMemoryStatusEx(&ms);
-    payload = std::string("{\"available\":") + (nativeeng::g_avail ? "true" : "false") +
-              ",\"variant\":" + JsonQuote(nativeeng::g_variant) +
-              ",\"cpus\":" + std::to_string((int)std::thread::hardware_concurrency()) +
-              ",\"physCores\":" + std::to_string(PhysCoreCount()) +
-              
-              CpuSplitStatusJson() +
-              ",\"memAvailMB\":" + std::to_string(MemAvailMB()) +
-              ",\"memMB\":" + std::to_string((long long)(ms.ullTotalPhys / (1024 * 1024))) +
-              
-              ",\"engineThreads\":" + std::to_string(g_threads) +
-              ",\"engineHashMB\":" + std::to_string(g_hashMB) +
-              // Persisted user prefs (0 = never set) so the UI can restore the source of truth.
-              ",\"userThreads\":" + std::to_string(g_usrThreads.load()) +
-              ",\"userHashMB\":" + std::to_string(nativeeng::g_usrHashMB.load()) +
-              ",\"lanes\":[\"main\",\"sub\",\"fwd\"]}";
-  } else if (idx < 0) {
-    payload = "{\"error\":\"bad lane\"}";
-  } else if (route == "cmd") {
-
-    // ★ 2026-10-15：HTTP 控制面同样支持资源意图（bridge.js 连线页用）——
-    //   ?res=full|plan&claim=1&busy=sub,fwd → C++ 计算数字并前置 INFO 指令，再写命令本体。
-    std::string body2 = reqBody;
-    std::string rq = qget("res");
-    if (nativeeng::g_avail && idx >= 0 && !rq.empty()) {
-      int resT = (rq == "full") ? 1 : (rq == "plan") ? 2 : 0;
-      int resH = (qget("claim") == "1") ? 1 : 0;
-      std::vector<std::string> busyNames;
-      std::string b = qget("busy");
-      size_t p0 = 0;
-      while (p0 < b.size()) {
-        size_t p1 = b.find(',', p0);
-        std::string nm = b.substr(p0, (p1 == std::string::npos ? b.size() : p1) - p0);
-        if (!nm.empty()) busyNames.push_back(nm);
-        if (p1 == std::string::npos) break;
-        p0 = p1 + 1;
-      }
-      if (resT || resH) body2 = nativeeng::ResPreCmds(idx, resT, resH, busyNames) + reqBody;
-    }
-    bool ok = nativeeng::WriteEnsured(idx, body2);
-
-    if (ok && reqBody.find("YXBOARD") != std::string::npos ||
-        ok && reqBody.find("YXNBEST") != std::string::npos) {
-      
-      LogMsg("[eng-cmd] " + reqBody.substr(0, 300));
-    } else if (ok && reqBody.find("INFO RULE") != std::string::npos) {
-      static DWORD lastCmdLog = 0;
-      DWORD nowC = GetTickCount();
-      if (nowC - lastCmdLog >= 400) {
-        lastCmdLog = nowC;
-        LogMsg("[eng-cmd] " + reqBody.substr(0, 200));
-      }
-    }
-    payload = std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
-  } else if (route == "ensure") {
-    
-    bool ok = nativeeng::Ensure(idx);
-    payload = std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
-  } else if (route == "reset") {
-    bool ok = nativeeng::Spawn(idx);
-    payload = std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
-  } else if (route == "out") {
-    uint64_t since = (uint64_t)strtoull(qget("since").c_str(), nullptr, 10);
-    payload = nativeeng::Poll(idx, since);
-    
-    static DWORD lastOutLog = 0;
-    DWORD nowO = GetTickCount();
-    if (nowO - lastOutLog >= 400) {
-      lastOutLog = nowO;
-      std::string outSnap = payload.substr(0, 240);
-      LogMsg("[eng-out] since=" + std::to_string(since) + " -> " + outSnap);
-    }
-  } else {
-    payload = "{\"error\":\"unknown engine route\"}";
-  }
-  return payload;
-}
-
-#if 0   
-        
-static const char* UiHttpMime(const std::string& p) {
-  size_t dot = p.rfind('.');
-  std::string e = (dot == std::string::npos) ? "" : p.substr(dot);
-  for (auto& c : e) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-  if (e == ".html") return "text/html; charset=utf-8";
-  if (e == ".js")   return "text/javascript; charset=utf-8";
-  if (e == ".css")  return "text/css; charset=utf-8";
-  if (e == ".wasm") return "application/wasm";
-  return "application/octet-stream";
-}
-
-static void HttpUiServer() {
-  WSADATA wsd;
-  if (WSAStartup(MAKEWORD(2, 2), &wsd) != 0) { LogMsg("[ui-http] WSAStartup failed"); return; }
-  SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (ls == INVALID_SOCKET) return;
-  int one = 1;
-  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
-  sockaddr_in addr = {};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  
-  addr.sin_port = htons(0);
-  if (bind(ls, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(ls, 8) != 0) {
-    LogMsg("[ui-http] bind/listen failed (even port 0?!)");
-    closesocket(ls);
-    WSACleanup();
-    return;
-  }
-  sockaddr_in bound = {};
-  int blen = sizeof(bound);
-  int port = 0;
-  if (getsockname(ls, (sockaddr*)&bound, &blen) == 0) port = ntohs(bound.sin_port);
-  g_uiPort.store(port > 0 ? port : 8965);
-  LogMsg("[ui-http] UI+AI serving on http://127.0.0.1:" + std::to_string(g_uiPort.load()) +
-         "/ (COOP/COEP on, port auto-assigned - no collision possible)");
-  while (g_running.load()) {
-    SOCKET cs = accept(ls, nullptr, nullptr);
-    if (cs == INVALID_SOCKET) break;
-    std::thread([cs] {
-      std::string req;
-      char buf[4096];
-      for (;;) {
-        int n = recv(cs, buf, sizeof(buf) - 1, 0);
-        if (n <= 0) { closesocket(cs); return; }
-        buf[n] = 0; req += buf;
-        if (req.find("\r\n\r\n") != std::string::npos) break;
-        if (req.size() > 16384) break;
-      }
-      size_t sp1 = req.find(' ');
-      size_t sp2 = (sp1 == std::string::npos) ? std::string::npos : req.find(' ', sp1 + 1);
-      std::string method = (sp1 != std::string::npos) ? req.substr(0, sp1) : "GET";
-      std::string path = (sp1 != std::string::npos && sp2 != std::string::npos)
-                             ? req.substr(sp1 + 1, sp2 - sp1 - 1) : "";
-      std::string query;
-      size_t q = path.find('?');
-      if (q != std::string::npos) { query = path.substr(q + 1); path = path.substr(0, q); }
-
-      std::string reqBody;
-      {
-        size_t he = req.find("\r\n\r\n");
-        if (he != std::string::npos) {
-          reqBody = req.substr(he + 4);
-          size_t clPos = req.find("Content-Length:");
-          if (clPos == std::string::npos) clPos = req.find("content-length:");
-          size_t want = 0;
-          if (clPos != std::string::npos) want = (size_t)strtoul(req.c_str() + clPos + 15, nullptr, 10);
-          if (want > (size_t)4 << 20) want = (size_t)4 << 20;      
-          if (reqBody.size() < want) {
-            reqBody.reserve(want);
-            while (reqBody.size() < want) {
-              int n = recv(cs, buf, sizeof(buf) - 1, 0);
-              if (n <= 0) break;
-              reqBody.append(buf, n);
-            }
-          }
-          if (reqBody.size() > want && clPos != std::string::npos) reqBody.resize(want);
-        }
-      }
-
-      std::vector<uint8_t> body;
-      const char* mime = "application/octet-stream";
-      int status = 200; const char* statusText = "OK";
-      std::string extra;
-
-      if (!path.empty() && path[0] == '/') {
-        if (path.rfind("/engine/", 0) == 0) {
-          
-          auto qget = [&](const char* key) -> std::string {
-            std::string k = std::string(key) + "=";
-            size_t p = query.find(k);
-            if (p == std::string::npos) return "";
-            size_t e2 = query.find('&', p);
-            return query.substr(p + k.size(), e2 == std::string::npos ? std::string::npos : e2 - (p + k.size()));
-          };
-          std::string route = path.substr(8);
-          std::string lane  = qget("lane");
-          int idx = lane.empty() ? 0 : nativeeng::LaneIndex(lane);
-          std::string payload;
-          if (route == "status") {
-            nativeeng::Probe();
-            MEMORYSTATUSEX ms = {}; ms.dwLength = sizeof(ms);
-            GlobalMemoryStatusEx(&ms);
-            payload = std::string("{\"available\":") + (nativeeng::g_avail ? "true" : "false") +
-                      ",\"variant\":" + JsonQuote(nativeeng::g_variant) +
-                      ",\"cpus\":" + std::to_string((int)std::thread::hardware_concurrency()) +
-                      ",\"physCores\":" + std::to_string(PhysCoreCount()) +
-                      ",\"memAvailMB\":" + std::to_string(MemAvailMB()) +
-                      ",\"memMB\":" + std::to_string((long long)(ms.ullTotalPhys / (1024 * 1024))) +
-                      
-                      ",\"engineThreads\":" + std::to_string(g_threads) +
-                      ",\"engineHashMB\":" + std::to_string(g_hashMB) +
-                      ",\"userThreads\":" + std::to_string(g_usrThreads.load()) +
-                      ",\"userHashMB\":" + std::to_string(nativeeng::g_usrHashMB.load()) +
-                      ",\"lanes\":[\"main\",\"sub\",\"fwd\"]}";
-          } else if (idx < 0) {
-            payload = "{\"error\":\"bad lane\"}";
-          } else if (route == "cmd") {
-            
-            std::string text = reqBody;
-            bool ok = nativeeng::WriteEnsured(idx, text);
-            payload = std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
-          } else if (route == "ensure") {
-            
-            bool ok = nativeeng::Ensure(idx);
-            payload = std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
-          } else if (route == "reset") {
-            bool ok = nativeeng::Spawn(idx);
-            payload = std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
-          } else if (route == "out") {
-            uint64_t since = (uint64_t)strtoull(qget("since").c_str(), nullptr, 10);
-            payload = nativeeng::Poll(idx, since);
-          } else {
-            payload = "{\"error\":\"unknown engine route\"}";
-          }
-          mime = "application/json; charset=utf-8";
-          extra = "Cache-Control: no-store\r\n";
-          body.assign(payload.begin(), payload.end());
-        } else if (path.rfind("/ai/", 0) == 0) {
-          std::string name = path.substr(4);
-          bool nameOk = !name.empty() && name.find("..") == std::string::npos &&
-                        name.find('/') == std::string::npos && name.find('\\') == std::string::npos;
-          if (nameOk) {
-            std::ifstream ff(Join(Join(ExeDir(), L"resources"), Utf8ToWide(name)), std::ios::binary);
-            if (ff) {
-              body.assign((std::istreambuf_iterator<char>(ff)), std::istreambuf_iterator<char>());
-              mime = UiHttpMime(name);
-              extra = "Cache-Control: max-age=86400\r\n";
-            }
-          }
-        } else {
-          std::string name = path.substr(1);
-          bool nameOk = !name.empty() && name.find("..") == std::string::npos &&
-                        name.find('/') == std::string::npos && name.find('\\') == std::string::npos &&
-                        name.find('.') != std::string::npos;
-          if (nameOk) {
-            std::wstring enc = Join(Join(ExeDir(), L"calc"), Utf8ToWide(name) + L".enc");
-            if (FileExists(enc) && gbCalcReadEncFile(enc, body)) {
-              
-            } else {
-            std::ifstream f(Join(Join(ExeDir(), L"calc"), Utf8ToWide(name)), std::ios::binary);
-            if (f) body.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-          }
-          
-          extra = "Cache-Control: no-store\r\n";
-          mime = UiHttpMime(name);
-          }
-        }
-      }
-      if (body.empty()) { status = 404; statusText = "Not Found"; mime = "text/plain"; }
-      char head[512];
-      snprintf(head, sizeof(head),
-               "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n%s"
-               "Cross-Origin-Opener-Policy: same-origin\r\n"
-               "Cross-Origin-Embedder-Policy: require-corp\r\n"
-               "Content-Length: %zu\r\nConnection: close\r\n\r\n",
-               status, statusText, mime, extra.c_str(), body.size());
-      LogMsg("[ui-http] req " + method + " " + path + (query.empty() ? "" : ("?" + query)));
-      std::string h = head;
-      SendAll(cs, h.c_str(), (int)h.size());
-      if (!body.empty()) SendAll(cs, (const char*)body.data(), (int)body.size());
-      closesocket(cs);
-    }).detach();
-  }
-  closesocket(ls);
-  WSACleanup();
-}
-#endif  
 
 static void InboxFileWatcher() {
   wchar_t tmp[MAX_PATH] = {0};
@@ -3629,6 +3677,19 @@ static void InboxFileWatcher() {
     Sleep(1200);
   }
 }
+
+static void EnsureJob() {
+  if (g_job) return;
+  g_job = CreateJobObjectW(nullptr, nullptr);
+  if (!g_job) return;
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {};
+  jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (!SetInformationJobObject(g_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+    CloseHandle(g_job);
+    g_job = nullptr;
+  }
+}
+static void CloseJobHandle() { if (g_job) { CloseHandle(g_job); g_job = nullptr; } }
 
 template <class T> class Cb : public T {
  public:
@@ -3696,6 +3757,26 @@ static std::wstring AiMimeFor(const std::wstring& p) {
   return L"application/octet-stream";
 }
 
+static const char* kUiMissingHtml =
+  "<!doctype html><meta charset=\"utf-8\"><title>\xE7\x95\x8C\xE9\x9D\xA2\xE7\xBC\xBA\xE5\xA4\xB1</title>"
+  "<style>html,body{height:100%;margin:0;background:#1b1f24;color:#e6edf3;"
+  "font:15px/1.7 'Segoe UI','Microsoft YaHei',sans-serif;display:flex;align-items:center;"
+  "justify-content:center}main{max-width:34rem;padding:2rem;border:1px dashed #3d444d;"
+  "border-radius:12px}h1{font-size:1.15rem;margin:0 0 .6rem;color:#e5534b}p{margin:.4rem 0;color:#c9d1d9}"
+  "code{background:#262c34;padding:.1rem .35rem;border-radius:5px}</style>"
+  "<main><h1>\xE7\x95\x8C\xE9\x9D\xA2\xE8\xB5\x84\xE6\xBA\x90\xE7\xBC\xBA\xE5\xA4\xB1</h1>"
+  "<p>\xE7\xA8\x8B\xE5\xBA\x8F\xE6\x89\xBE\xE4\xB8\x8D\xE5\x88\xB0 <code>calc\\ui.pak</code>"
+  "\xEF\xBC\x88\xE7\x95\x8C\xE9\x9D\xA2\xE8\xB5\x84\xE6\xBA\x90\xE5\x8C\x85\xEF\xBC\x89\xE3\x80\x82</p>"
+  "<p>\xE5\xB8\xB8\xE8\xA7\x81\xE5\x8E\x9F\xE5\x9B\xA0\xEF\xBC\x9A\xE5\xAE\x89\xE5\x85\xA8\xE8\xBD\xAF\xE4\xBB\xB6"
+  "\xEF\xBC\x88\xE5\xA6\x82 360\xE3\x80\x81\xE9\x82\x81\xE6\x8A\xA4\xEF\xBC\x89\xE5\xB0\x86\xE5\xAE\x83\xE9\x9A\x94"
+  "\xE7\xA6\xBB\xE6\x88\x96\xE5\x88\xA0\xE9\x99\xA4\xEF\xBC\x8C\xE6\x88\x96\xE5\x8D\x87\xE7\xBA\xA7\xE5\xAE\x89"
+  "\xE8\xA3\x85\xE6\x97\xB6\xE6\xAE\x8B\xE7\x95\x99\xE4\xBA\x86\xE6\x97\xA7\xE7\x9B\xAE\xE5\xBD\x95\xE3\x80\x82</p>"
+  "<p>\xE5\xA4\x84\xE7\x90\x86\xEF\xBC\x9A\xE6\x8A\x8A\xE5\xAE\x89\xE8\xA3\x85\xE7\x9B\xAE\xE5\xBD\x95\xE5\x8A\xA0"
+  "\xE5\x85\xA5\xE6\x9D\x80\xE8\xBD\xAF\xE7\x99\xBD\xE5\x90\x8D\xE5\x8D\x95\xEF\xBC\x8C\xE7\x84\xB6\xE5\x90\x8E"
+  "\xE9\x87\x8D\xE8\xA3\x85\xE4\xB8\x80\xE6\xAC\xA1\xE5\x8D\xB3\xE5\x8F\xAF\xE3\x80\x82</p>"
+  "<p style=\"opacity:.7\">UI package missing. Whitelist the install folder in your antivirus, "
+  "then reinstall.</p></main>";
+
 class ResHandler : public Cb<ICoreWebView2WebResourceRequestedEventHandler> {
  public:
   HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) override {
@@ -3738,15 +3819,6 @@ class ResHandler : public Cb<ICoreWebView2WebResourceRequestedEventHandler> {
       }
     }
 
-    if (path.rfind(L"engine/", 0) == 0) {
-      std::string route = WideToUtf8(path.substr(7));
-      std::string payload = NativeEngineRouteJson(route, query, reqBody);
-      RespondMem(args, 200, L"OK", L"application/json; charset=utf-8", L"Cache-Control", L"no-store",
-                 std::vector<uint8_t>(payload.begin(), payload.end()));
-      if (route != "out") LogMsg("[res] engine/" + route + " -> " + payload.substr(0, 80));
-      return S_OK;
-    }
-
     if (path.rfind(L"ai/", 0) == 0) {
       std::wstring name = path.substr(3);
       bool nameOk = !name.empty() && name.find(L"..") == std::wstring::npos &&
@@ -3767,8 +3839,9 @@ class ResHandler : public Cb<ICoreWebView2WebResourceRequestedEventHandler> {
     std::vector<uint8_t> content;
     bool ok = false;
     const char* how = "none";
-    std::wstring enc = Join(UiDir(), path + L".enc");
-    if (FileExists(enc) && gbCalcReadEncFile(enc, content)) { ok = true; how = "enc"; }
+            std::wstring enc = Join(UiDir(), path + L".enc");
+    if (gbCalcReadUiPak(Join(UiDir(), L"ui.pak"), WideToUtf8(path), content)) { ok = true; how = "pak"; }
+    else if (FileExists(enc) && gbCalcReadEncFile(enc, content)) { ok = true; how = "enc"; }
     else if (FileExists(enc)) { how = "enc-decrypt-FAILED"; }
     if (!ok) {
       std::wstring plain = Join(UiDir(), path);
@@ -3779,6 +3852,13 @@ class ResHandler : public Cb<ICoreWebView2WebResourceRequestedEventHandler> {
     }
     if (!ok || content.empty()) {
       
+            if (path == L"calc.html") {
+        std::string page(kUiMissingHtml);
+        LogMsg("[res] calc.html MISSING -> built-in notice page (ui.pak 被隔离/删除？)");
+        RespondMem(args, 200, L"OK", L"text/html; charset=utf-8", L"Cache-Control", L"no-store",
+                   std::vector<uint8_t>(page.begin(), page.end()));
+        return S_OK;
+      }
       LogMsg("[res] MISS " + WideToUtf8(path) + " (404)");
       RespondMem(args, 404, L"Not Found", L"text/plain", L"Cache-Control", L"no-store", {});
       return S_OK;
@@ -3801,10 +3881,6 @@ static void LayoutWebView() {
   g_controller->put_Bounds(r);
 }
 
-// ★ 2026-10-16：主页面「沉默」时的取证探针。沉默 = 宿主 serve 了 calc.html/css/js，
-//   此后页面一条消息都不发、也收不到 ready。两种完全不同的病因必须区分开：
-//     · 有回话 ⇒ 渲染进程活着、JS 能跑 ⇒ 卡在 boot() / chrome.webview 缺失；
-//     · 没回话 ⇒ 渲染进程根本没起来（浏览器/GPU 进程问题）。
 static const char* kSilentProbeJs =
     "(function(){try{return JSON.stringify({rs:document.readyState,"
     "cv:(window.chrome&&window.chrome.webview)?1:0,title:document.title,"
@@ -3831,13 +3907,6 @@ class EvalHandler : public Cb<ICoreWebView2ExecuteScriptCompletedHandler> {
   }
 };
 
-// ★ 2026-10-13：这里的更新链接**不再**跟着 GB_SUITE_ENGINE 走。
-//   本 fork（desktop-connect）是「单训练器独立版 / 连线版」，它的构建脚本为了拿到
-//   host.cpp 里的引擎看门狗而定义了 /DGB_SUITE_ENGINE —— 于是旧写法把更新链接也一起
-//   切成了三件套的 b016l4d3id / 55555，用户点「检查更新」会被导航到**错误的安装包**。
-//   链接只认本 fork 自己的身份：连线版 = 训练器独立版 = b016l49aqj / 15
-//   （与 desktop-connect/ui/calc.js 的 UPDATE_URL / UPDATE_PWD 一致，
-//    也与 tools/build-installer.js 的 TRAINER_URL 一致）。
 static const char* kUpdateShareUrl = "https://wwbbj.lanzout.com/b016l49aqj";
 static const char* kUpdateSharePwd = "15";
 
@@ -3935,72 +4004,6 @@ static void UpdAutofillPwd() {
 }
 
 static std::wstring WebView2UserDataDir();   
-static const __int64 kUpdCleanLimit = 128LL * 1024 * 1024;   
-static const DWORD kUpdCleanMinGap = 60000;                  
-static DWORD g_updLastCleanTry = 0;
-
-static __int64 UpdDirSize(const std::wstring& root) {
-  __int64 total = 0;
-  WIN32_FIND_DATAW fd;
-  HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
-  if (h == INVALID_HANDLE_VALUE) return 0;
-  do {
-    if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) continue;
-    std::wstring full = root + L"\\" + fd.cFileName;
-    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) total += UpdDirSize(full);
-    else total += ((__int64)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-  } while (FindNextFileW(h, &fd));
-  FindClose(h);
-  return total;
-}
-
-static void UpdDeleteTree(const std::wstring& root) {
-  WIN32_FIND_DATAW fd;
-  HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
-  if (h != INVALID_HANDLE_VALUE) {
-    do {
-      if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) continue;
-      std::wstring full = root + L"\\" + fd.cFileName;
-      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) UpdDeleteTree(full);
-      else { SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(full.c_str()); }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-  }
-  SetFileAttributesW(root.c_str(), FILE_ATTRIBUTE_NORMAL);
-  RemoveDirectoryW(root.c_str());
-}
-
-static void UpdSweepCacheDirs() {
-  static const wchar_t* dirs[] = {
-    L"Cache", L"Code Cache", L"GPUCache", L"DawnCache", L"DawnGraphiteCache",
-    L"Service Worker", L"IndexedDB", L"Session Storage", L"CacheStorage", L"SharedWorker"
-  };
-  static const wchar_t* files[] = { L"Cookies", L"Cookies-journal" };
-  std::wstring root = WebView2UserDataDir() + L"\\EBWebView";
-  for (auto n : dirs) {
-    std::wstring d = root + L"\\" + n;
-    DWORD att = GetFileAttributesW(d.c_str());
-    if (att == INVALID_FILE_ATTRIBUTES || !(att & FILE_ATTRIBUTE_DIRECTORY)) continue;
-    UpdDeleteTree(d);
-  }
-  for (auto f : files) {
-    std::wstring d = root + L"\\" + f;
-    DWORD att = GetFileAttributesW(d.c_str());
-    if (att == INVALID_FILE_ATTRIBUTES) continue;
-    SetFileAttributesW(d.c_str(), FILE_ATTRIBUTE_NORMAL);
-    DeleteFileW(d.c_str());
-  }
-  LogMsg("[upd] browsing data >128MB auto-swept (search history kept)");
-}
-
-static void UpdMaybeCleanData() {
-  DWORD now = GetTickCount();
-  if (now - g_updLastCleanTry < kUpdCleanMinGap) return;
-  g_updLastCleanTry = now;
-  std::wstring root = WebView2UserDataDir();
-  if (UpdDirSize(root) < kUpdCleanLimit) return;   
-  UpdSweepCacheDirs();
-}
 
   static std::wstring UpdToolBarHtml(bool dark, bool langEn) {
     std::wstring bodyCls = dark ? L"" : L" class=\"light\"";   
@@ -4305,7 +4308,6 @@ class UpdNavDoneHandler : public Cb<ICoreWebView2NavigationCompletedEventHandler
     if (!g_updWebview) return S_OK;
     UpdAutofillPwd();
     UpdNavSync();
-    UpdMaybeCleanData();   
     return S_OK;
   }
 };
@@ -4329,7 +4331,7 @@ class UpdDownloadHandler : public Cb<ICoreWebView2DownloadStartingEventHandler> 
     if (SUCCEEDED(op->get_ResultFilePath(&rfp)) && rfp) {
       std::wstring p = rfp;
       CoTaskMemFree(rfp);
-      size_t bs = p.find_last_of(L'\\\\'), sl = p.find_last_of(L'/');
+      size_t bs = p.find_last_of(L'\\'), sl = p.find_last_of(L'/');
       size_t at = (bs == std::wstring::npos) ? sl : ((sl == std::wstring::npos) ? bs : (bs > sl ? bs : sl));
       if (at != std::wstring::npos && at + 1 < p.size()) defName = p.substr(at + 1);
     }
@@ -4356,7 +4358,6 @@ class UpdCtlHandler : public Cb<ICoreWebView2CreateCoreWebView2ControllerComplet
     EventRegistrationToken tok = {};
     g_updWebview->add_NavigationCompleted(new UpdNavDoneHandler(), &tok);
     g_updWebview->add_HistoryChanged(new UpdHistHandler(), &tok);       
-    UpdMaybeCleanData();   
     
     ICoreWebView2_4* wv2 = nullptr;
     if (SUCCEEDED(g_updWebview->QueryInterface(IID_PPV_ARGS(&wv2)))) {
@@ -4478,6 +4479,100 @@ static void OpenUpdateWindow(bool asSearch) {
   SetForegroundWindow(g_updHwnd);
 }
 
+static std::string SysInfoJson();   namespace eng {
+namespace host {
+
+HANDLE Job() { return g_job; }
+void PostPage(const std::string& json) { PostToPageSoon(json); }
+void PostLink(const std::string& json) { PostToLinkPageSoon(json); }
+void Log(const std::string& s) { LogMsg(s); }
+std::wstring EngineDir() { return ExeDir(); }
+void ChildTracked(HANDLE h) { ChildTrack(h); }
+bool ApplyAffinity(HANDLE h) { return ApplyEngineAffinity(h); }
+void PinHostAway() { CpuSplitPinHost(); }
+void UnpinHost() { CpuSplitUnpinHost(); }
+void OnVariantChanged() { PostToPage(SysInfoJson()); }
+
+int PhysCores() { return PhysCoreCount(); }
+int LogicCores() { return CpuCount(); }
+int ThreadsMaxHost() { return ThreadsMax(); }
+long long TotalPhysKB() { return (long long)MemTotalMB() * 1024; }
+
+}  // namespace host
+}  // namespace eng
+
+static std::wstring StateDir() {
+  std::wstring d;
+  wchar_t b[MAX_PATH] = {0};
+  if (GetEnvironmentVariableW(L"LOCALAPPDATA", b, MAX_PATH) && b[0])
+    d = std::wstring(b) + L"\\MeterGomoku";
+  else
+    d = ExeDir();
+  CreateDirectoryW(d.c_str(), nullptr);
+  return d;
+}
+static std::wstring StateFile() { return Join(StateDir(), L"state.json"); }
+
+static std::string JsonObjAfter(const std::string& s, const char* key) {
+  size_t p = s.find(key);
+  if (p == std::string::npos) return "";
+  p = s.find('{', p);
+  if (p == std::string::npos) return "";
+  int depth = 0; bool inStr = false, esc = false;
+  for (size_t i = p; i < s.size(); ++i) {
+    char c = s[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c == '\\') esc = true;
+      else if (c == '"') inStr = false;
+      continue;
+    }
+    if (c == '"') { inStr = true; continue; }
+    if (c == '{') depth++;
+    else if (c == '}') { if (--depth == 0) return s.substr(p, i - p + 1); }
+  }
+  return "";
+}
+
+static bool WriteStateAtomic(const std::string& json) {
+  if (json.empty() || json.size() > (256u << 10)) return false;
+  std::wstring f = StateFile(), tmp = f + L".tmp";
+  HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (!h) return false;
+  bool ok = true;
+  const char* p = json.data();
+  size_t left = json.size();
+  while (left) {
+    DWORD n = 0;
+    if (!WriteFile(h, p, (DWORD)left, &n, nullptr) || n == 0) { ok = false; break; }
+    p += n; left -= n;
+  }
+  FlushFileBuffers(h);
+  CloseHandle(h);
+  if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+  if (!MoveFileExW(tmp.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(tmp.c_str());
+    return false;
+  }
+  return true;
+}
+
+static std::string ReadStateFile() {
+  HANDLE h = CreateFileW(StateFile().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (!h) return "";
+  std::string o;
+  char buf[4096];
+  DWORD n = 0;
+  while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n) {
+    if (o.size() + n > (256u << 10)) { o.clear(); break; }
+    o.append(buf, n);
+  }
+  CloseHandle(h);
+  return o;
+}
+
 class MsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
  public:
   HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* e) override {
@@ -4485,54 +4580,45 @@ class MsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
     if (FAILED(e->get_WebMessageAsJson(&raw)) || !raw) return S_OK;
      std::string s = WideToUtf8(raw);
      CoTaskMemFree(raw);
+               LPWSTR src = nullptr;
+     if (SUCCEEDED(e->get_Source(&src)) && src) {
+       std::wstring su(src);
+       CoTaskMemFree(src);
+       if (su.rfind(L"https://gbcalc.test/", 0) != 0 && su != L"https://gbcalc.test") {
+         LogMsg("[msg] dropped untrusted source: " + WideToUtf8(su).substr(0, 120));
+         return S_OK;
+       }
+     }
      LogMsg("[msg] " + s.substr(0, 200));
-    
-    if (s.find("\"engine\"") != std::string::npos && s.find("\"op\":") != std::string::npos) {
 
-      // ★ 2026-10-16：推送是页面消费引擎输出的唯一通道（连线页也如此）。
-      //   任何页面的 engine 命令都确保推送开启；连线期间由 g_engineOutToLink 决定投递目标。
-      g_pushEngineOut = true;
-      g_pushEverOn = true;
-      std::string op   = JsonStrAfter(s, "\"op\":");
-      std::string lane = JsonStrAfter(s, "\"lane\":");
-      int id = atoi(s.c_str() + (s.find("\"id\":") == std::string::npos
-                                   ? 0 : s.find("\"id\":") + 5));
-      auto cmds = JsonStrArray(s, "\"cmds\":");
-      // ★ 2026-10-15：解析资源意图（t: full|plan / h: claim + busy 忙碌名单）——
-      //   数字与 INFO 下发在 HandlePageCmd 内由 C++ 资源管理器完成。
-      int resT = 0, resH = 0;
-      std::vector<std::string> busyNames;
-      {
-        size_t rp = s.find("\"res\":{");
-        if (rp != std::string::npos) {
-          std::string r = s.substr(rp);
-          resT = (r.find("\"t\":\"full\"") != std::string::npos) ? 1
-               : (r.find("\"t\":\"plan\"") != std::string::npos) ? 2 : 0;
-          resH = (r.find("\"h\":\"claim\"") != std::string::npos) ? 1 : 0;
-          busyNames = JsonStrArray(r, "\"busy\":");
-        }
-      }
-      int idx = nativeeng::LaneIndex(lane);
-      PostToPageSoon(nativeeng::HandlePageCmd(op, idx, cmds, id, resT, resH, busyNames));
+                if (s.find("\"stateSave\"") != std::string::npos) {
+      std::string obj = JsonObjAfter(s, "\"data\":");
+      bool ok = WriteStateAtomic(obj);
+      if (!ok) LogMsg("[state] 写入失败（保留上一份完整文件）");
       return S_OK;
     }
-     if (s.find("\"engineConfig\"") != std::string::npos) {
-      auto num = [&](const char* k) -> int {
-        size_t p = s.find(k);
-        if (p == std::string::npos) return 0;
-        return atoi(s.c_str() + p + strlen(k));
-      };
-      int t = num("\"threads\":");
-      int h = num("\"hashMB\":");
+    if (s.find("\"stateLoad\"") != std::string::npos) {
+      std::string st = ReadStateFile();
+      PostToPageSoon(std::string("{\"type\":\"stateLoaded\",\"data\":") +
+                     (st.empty() ? "null" : st) + "}");
+      return S_OK;
+    }
+
+            if (s.find("\"engine\"") != std::string::npos && s.find("\"op\":") != std::string::npos) {
+      std::string op = JsonStrAfter(s, "\"op\":");
+      int id = JsonIntAfter(s, "\"id\":");
+      if (op == "db") { DbOpFromPage(s); return S_OK; }
+      eng::HandleOp(op, id, s, false);
+                  if (op == "config") PostToPage(SysInfoJson());
+      return S_OK;
+    }
+    if (s.find("\"engineConfig\"") != std::string::npos) {
+      int t = JsonIntAfter(s, "\"threads\":");
+      int h = JsonIntAfter(s, "\"hashMB\":");
       bool cfgChanged = (t != g_threads || h != g_hashMB);
       g_threads = t; g_hashMB = h;
-
       LogMsg("[ai] engineConfig threads=" + std::to_string(t) + " hashMB=" + std::to_string(h) + " (in-page)");
-
-      // ★ 2026-10-15：用户偏好进 C++ 资源管理器 —— 原生引擎的 THREAD_NUM / HASH_SIZE
-      //   再分配由宿主直接完成（占主全量、其余 64MB 待机），不再经页面 JS 公式计算。
-      nativeeng::SetUserPrefs(t, h);
-
+            eng::SetUserPrefs(t, h);
       if (cfgChanged || g_linkCfgSeen == 0) {
         g_linkCfgSeen = 1;
         PostToLinkPageSoon(std::string("{\"type\":\"engineCfg\",\"threads\":") +
@@ -4540,6 +4626,19 @@ class MsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
       }
       return S_OK;
     }
+
+                if (s.find("\"painted\"") != std::string::npos) {
+      if (!g_mainPageShown) {
+                if (g_hwnd && IsWindow(g_hwnd)) SetTimer(g_hwnd, kMainTimerRevealFallback, 1200, nullptr);
+        LogBoot("UI FIRST FRAME");
+        if (g_hwnd && IsWindow(g_hwnd))
+          SetTimer(g_hwnd, kMainTimerRevealSettle, kMainRevealSettleMs, nullptr);
+        else
+          RevealMainPage();
+      }
+      return S_OK;
+    }
+
     if (s.find("\"ready\"") != std::string::npos) {
       if (!g_pending.empty()) {
         std::string p = g_pending; g_pending.clear();
@@ -4549,15 +4648,13 @@ class MsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
       SaveUiPrefs(s);
       g_uiDark = (JsonStrAfterDecoded(s, JKey("theme").c_str()) != "light");
       ApplyDarkTitleBar(g_hwnd, g_uiDark);
-      RevealMainPage();
       KillTimer(g_hwnd, kMainTimerReload);
       LogBoot("PAGE READY");
-      LogMsg("[ui] main page ready - splash removed");
+      LogMsg("[ui] main page ready - splash stays until the first UI frame is painted");
+            SetTimer(g_hwnd, kMainTimerRevealFallback, 600, nullptr);
       
       SetTimer(g_hwnd, kMainTimerHook, 50, nullptr);
-      
-      PrewarmReviewWindow();
-      return S_OK;
+                  return S_OK;
     }
     
     if (s.find("uiTheme") != std::string::npos) {
@@ -4642,6 +4739,23 @@ class MsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
       return S_OK;
     }
     
+    if (s.find("\"openSettings\"") != std::string::npos) {
+      OpenSetWindow();
+      return S_OK;
+    }
+    if (s.find("\"mainSync\"") != std::string::npos) {
+      // the main window changed settings (AI sides, think time, ...): the settings window
+      // is the master panel and follows immediately
+      std::string patch = JsonStrAfterDecoded(s, "\"patch\":");
+      if (!patch.empty()) {
+        g_mainPatch = patch;
+        if (g_setWebview) {
+          g_setWebview->PostWebMessageAsJson(
+              Utf8ToWide("{\"type\":\"setSync\",\"patch\":" + patch + "}").c_str());
+        }
+      }
+      return S_OK;
+    }
     if (s.find("\"openLink\"") != std::string::npos) {
       
       if (g_visHwnd) PostMessageW(g_visHwnd, WM_CLOSE, 0, 0);
@@ -4649,12 +4763,7 @@ class MsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
       return S_OK;
     }
     
-    // ★ 2026-10-16（用户：「变规则的时候不能顺利的切换规则而评估」）：
-    //   主窗口改规则时 calc.js 会发 {type:'linkCfgSync', rule:N}（见 sel_rule.onchange /
-    //   setLinkMode），但 MsgHandler 里**从来没有这个分支** —— 消息被静默吞掉，连线窗
-    //   永远不知道主界面把规则改了，继续按旧规则算平衡点与评估。这里补上转发：
-    //   连线页 calc.js 收到后 lkBridgeRule() → 高亮 + BS.rule 同步 → bridge.js 清置换表重算。
-    if (s.find("\"linkCfgSync\"") != std::string::npos) {
+                        if (s.find("\"linkCfgSync\"") != std::string::npos) {
       std::string payload = s;
       size_t p = payload.find('{');
       if (p != std::string::npos) payload = payload.substr(p);
@@ -4686,11 +4795,48 @@ class MsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
       return S_OK;
     }
     
+    if (s.find("\"saveSgf\"") != std::string::npos) {
+      SaveSgfFromPage(s, g_hwnd);
+      return S_OK;
+    }
+
     if (s.find("\"savePng\"") != std::string::npos) {
       SavePngFromPage(s, g_hwnd);
       return S_OK;
     }
     
+    if (s.find("\"saveDocx\"") != std::string::npos) {
+      DocxSaveResult r = SaveDocxFromPage(s, g_hwnd);
+      PostToPage(std::string("{\"type\":\"docxSaved\",\"ok\":") + (r.ok ? "true" : "false") +
+                 ",\"path\":" + JsonQuote(WideToUtf8(r.path)) + "}");
+      return S_OK;
+    }
+    
+    if (s.find("\"openReviewApp\"") != std::string::npos) {
+      std::wstring exe = Join(ExeDir(), L"Review and analyze.exe");
+      if (!FileExists(exe)) { LogMsg("[review] not found: " + WideToUtf8(exe)); return S_OK; }
+      HINSTANCE hr = ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr,
+                                   ExeDir().c_str(), SW_SHOWNORMAL);
+      LogMsg("[review] launch " + WideToUtf8(exe) +
+             (((INT_PTR)hr > 32) ? " ok" : " failed"));
+      return S_OK;
+    }
+
+        if (s.find("\"chartTitle\"") != std::string::npos) {
+      if (g_rvcHwnd && IsWindow(g_rvcHwnd))
+        SetWindowTextW(g_rvcHwnd, kRvcTitle);
+      return S_OK;
+    }
+        if (s.find("\"chartSync\"") != std::string::npos) {
+      g_chartSnap = s;
+      if (g_rvcHwnd && g_rvcPageReady) PostToChartPage(s);
+      return S_OK;
+    }
+    if (s.find("\"openChart\"") != std::string::npos) {
+      OpenChartWindow();
+      return S_OK;
+    }
+
     if (s.find("\"saveTxt\"") != std::string::npos) {
       TxtSaveResult r = SaveTxtFromPage(s, g_hwnd);
       if (r.ok) {
@@ -4710,6 +4856,91 @@ class MsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
     if (s.find("\"histImported\"") != std::string::npos) {
       LogMsg("[hist] imported n=" + std::to_string(JsonIntAfter(s, "\"n\":")) +
              " fp=" + JsonStrAfter(s, "\"fp\":"));
+      return S_OK;
+    }
+
+        if (s.find("\"saveJson\"") != std::string::npos) {
+      SaveJsonFromPage(s, g_hwnd);
+      return S_OK;
+    }
+    if (s.find("\"saveTsv\"") != std::string::npos) {
+      TsvSaveResult r = SaveTsvFromPage(s, g_hwnd);
+      PostToPage(std::string("{\"type\":\"tsvSaved\",\"ok\":") + (r.ok ? "true" : "false") +
+                 ",\"path\":" + JsonQuote(WideToUtf8(r.path)) + "}");
+      return S_OK;
+    }
+    if (s.find("\"batchPickFolder\"") != std::string::npos) {
+      std::wstring p = PickBatchFolder(g_hwnd);
+      PostToPage("{\"type\":\"batchFolderPicked\",\"path\":" + JsonQuote(WideToUtf8(p)) + "}");
+      return S_OK;
+    }
+    if (s.find("\"batchWriteToFolder\"") != std::string::npos) {
+      std::string dir = JsonStrAfterDecoded(s, "\"path\":");
+      std::string name = JsonStrAfterDecoded(s, "\"name\":");
+      std::string data = JsonStrAfterDecoded(s, "\"data\":");
+      std::wstring out;
+      bool ok = BatchWriteFile(Utf8ToWide(dir), Utf8ToWide(name), data, &out);
+      PostToPage(std::string("{\"type\":\"batchFileSaved\",\"ok\":") + (ok ? "true" : "false") +
+                 ",\"name\":" + JsonQuote(name) + ",\"path\":" + JsonQuote(WideToUtf8(out)) + "}");
+      return S_OK;
+    }
+    if (s.find("\"batchHistSave\"") != std::string::npos) {
+      BatchHistorySave(s);
+      return S_OK;
+    }
+        if (s.find("\"batchClipWatchOn\"") != std::string::npos) {
+      StartClipWatch(1);
+      return S_OK;
+    }
+    if (s.find("\"codeClipWatchOn\"") != std::string::npos) {
+      StartClipWatch(2);
+      return S_OK;
+    }
+    if (s.find("\"codeClipWatchOff\"") != std::string::npos) {
+      if (g_clipWatchTarget == 2) StopClipWatch();
+      return S_OK;
+    }
+    if (s.find("\"batchClipWatchOff\"") != std::string::npos) {
+      StopClipWatch();
+      return S_OK;
+    }
+    if (s.find("\"batchClipRead\"") != std::string::npos) {
+      std::wstring txt = ReadClipboardText();
+      bool append = JsonIntAfter(s, "\"append\":") > 0;
+      PostToPage(std::string("{\"type\":\"batchClip\",\"append\":") + (append ? "true" : "false") +
+                 ",\"text\":" + JsonQuote(WideToUtf8(txt)) + "}");
+      return S_OK;
+    }
+    if (s.find("\"batchHistList\"") != std::string::npos) {
+      BatchHistoryList();
+      return S_OK;
+    }
+    if (s.find("\"batchHistRead\"") != std::string::npos) {
+      BatchHistoryRead(s);
+      return S_OK;
+    }
+    if (s.find("\"batchHistDelete\"") != std::string::npos) {
+      BatchHistoryDelete(s);
+      return S_OK;
+    }
+        if (s.find("\"dbPick\"") != std::string::npos) {
+      std::string action = JsonStrAfter(s, "\"action\":");
+      std::string name = JsonStrAfterDecoded(s, "\"name\":");
+      std::string coord = JsonStrAfterDecoded(s, "\"coord\":");
+      int rule = JsonIntAfter(s, "\"rule\":");
+      bool opening = (action == "open" || action == "importLib" || action == "merge");
+      std::wstring ext = L".db";
+      if (action == "exportTxt" || action == "exportTxtAll") ext = L".txt";
+      else if (action == "importLib" || action == "exportLib") ext = L".lib";
+      std::wstring suggest = opening ? L"" : (Utf8ToWide(name) + ext);
+      std::wstring picked = PickDbPath(g_hwnd, !opening, suggest, action);
+      PostToPage(std::string("{\"type\":\"dbPicked\",\"ok\":") +
+                 (picked.empty() ? "false" : "true") +
+                 ",\"action\":" + JsonQuote(action) +
+                 ",\"path\":" + JsonQuote(WideToUtf8(picked)) +
+                 ",\"name\":" + JsonQuote(name) +
+                 ",\"coord\":" + JsonQuote(coord) +
+                 ",\"rule\":" + std::to_string(rule) + "}");
       return S_OK;
     }
     return S_OK;
@@ -4759,12 +4990,6 @@ static long long DirSizeRecursive(const std::wstring& dir) {
   return sum;
 }
 
-// ★ 2026-10-16（用户：「Webview 渲染进程使用最新最科学的渲染方式」）：
-//   原来**每次启动**都无条件删掉 Cache / Code Cache / GPUCache / ShaderCache。
-//   那是「渲染不科学」的经典反例：Code Cache 一没，整个 calc.js（32 万字节）首次
-//   解析/编译全部重来；GPUCache + ShaderCache 一没，GPU 进程每次都要重建着色器缓存，
-//   轻则首屏慢、重则 GPU 进程起不来直接退软渲染。改为**按体积阈值**清理：
-//   只有缓存涨到 96 MB 以上才清（长期使用仍然不会无限膨胀），正常启动一律保留热缓存。
 static const long long kCachePurgeMinBytes = 96LL * 1024 * 1024;
 static void ClearWebViewCache(const std::wstring& udf, const char* when) {
   if (udf.empty()) return;
@@ -4772,8 +4997,13 @@ static void ClearWebViewCache(const std::wstring& udf, const char* when) {
     L"Cache", L"Code Cache", L"GPUCache", L"ShaderCache", L"VideoDecodeStats",
     L"blob_storage", L"Service Worker\\CacheStorage", L"Service Worker\\ScriptCache",
   };
+      const std::wstring roots[] = {
+    Join(Join(udf, L"EBWebView"), L"Default"),
+    Join(udf, L"EBWebView"),
+  };
   long long total = 0;
-  for (const wchar_t* d : kDirs) total += DirSizeRecursive(Join(udf, d));
+  for (const auto& root : roots)
+    for (const wchar_t* d : kDirs) total += DirSizeRecursive(Join(root, d));
   if (total < kCachePurgeMinBytes) {
     LogMsg("[wv2] " + std::string(when) + " 缓存 " + std::to_string(total / (1024 * 1024)) +
            " MB < " + std::to_string(kCachePurgeMinBytes / (1024 * 1024)) +
@@ -4782,12 +5012,14 @@ static void ClearWebViewCache(const std::wstring& udf, const char* when) {
   }
   long long freed = 0;
   int n = 0;
-  for (const wchar_t* d : kDirs) {
-    std::wstring p = Join(udf, d);
-    if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-    long long sz = DirSizeRecursive(p);
-    RemoveDirRecursive(p);
-    if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) { freed += sz; n++; }
+  for (const auto& root : roots) {
+    for (const wchar_t* d : kDirs) {
+      std::wstring p = Join(root, d);
+      if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+      long long sz = DirSizeRecursive(p);
+      RemoveDirRecursive(p);
+      if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) { freed += sz; n++; }
+    }
   }
   if (n > 0)
     LogMsg("[wv2] " + std::string(when) + " 清掉 WebView2 缓存 " + std::to_string(n) +
@@ -4806,11 +5038,12 @@ static std::string SysInfoJson() {
     mhz = 0;
   o += ",\"mhz\":" + std::to_string((int)mhz);
 
-  nativeeng::CpuCaps c = nativeeng::CpuIdCaps();
-  o += std::string(",\"isa\":{\"avx2\":") + (c.avx2 ? "true" : "false") +
-       ",\"avx512\":" + (c.avx512f ? "true" : "false") +
-       ",\"avx512vnni\":" + (c.avx512vnni ? "true" : "false") +
-       ",\"avxvnni\":" + (c.avxvnni ? "true" : "false") + "}";
+  eng::Caps ec = eng::GetCaps();
+  o += std::string(",\"isa\":{\"avx2\":") + (ec.hasAVX2 ? "true" : "false") +
+       ",\"avx512\":" + (ec.hasAVX512 ? "true" : "false") +
+       ",\"avx512vnni\":" + (ec.hasAVX512VNNI ? "true" : "false") +
+       ",\"avxvnni\":" + (ec.hasAVXVNNI ? "true" : "false") + "}";
+
 
   int l1 = 0, l2 = 0, l3 = 0;
   {
@@ -4871,8 +5104,10 @@ static std::string SysInfoJson() {
       o += ",\"diskFreeGB\":0";
   }
 
-  o += ",\"variant\":" + JsonQuote(nativeeng::g_variant);
-  o += ",\"native\":" + std::string(nativeeng::Available() ? "true" : "false");
+  o += ",\"variant\":" + JsonQuote(ec.variant);
+    o += ",\"variantBench\":" + JsonQuote(ec.benchVariant);
+  o += ",\"native\":" + std::string(ec.available ? "true" : "false");
+
   o += "}";
   return o;
 }
@@ -4891,35 +5126,51 @@ static std::string SysMemJson() {
          ",\"memLoad\":" + std::to_string(load) + "}";
 }
 
+// host handshake: CPU/engine capability snapshot shared by the main page and the settings page
+static std::string HostHandshakeJson() {
+  eng::Caps ec = eng::GetCaps();
+    int phys = PhysCoreCount();
+  int logi = CpuCount();
+
+  std::string o = "{\"type\":\"host\"";
+  o += ",\"cpu\":" + std::to_string(logi);
+  o += ",\"threadsDefault\":" + std::to_string(ThreadsDefault());
+  o += ",\"threadsMax\":" + std::to_string(ThreadsMax());
+  o += ",\"physCores\":" + std::to_string(phys);
+  o += ",\"memMB\":" + std::to_string(MemTotalMB());
+  o += ",\"memAvailMB\":" + std::to_string(MemAvailMB());
+  o += std::string(",\"native\":") + (ec.available ? "true" : "false");
+    o += ",\"userThreads\":" + std::to_string(ec.userThreads);
+  o += ",\"userHashMB\":" + std::to_string(ec.userHashMB);
+  o += ",\"variant\":" + JsonQuote(ec.variant);
+  o += ",\"cpuName\":" + JsonQuote(CpuName());
+        o += std::string(",\"sse\":") + (ec.hasSSE ? "true" : "false");
+  o += std::string(",\"avx2\":") + (ec.hasAVX2 ? "true" : "false");
+  o += std::string(",\"avx512\":") + (ec.hasAVX512 ? "true" : "false");
+  o += std::string(",\"avx512vnni\":") + (ec.hasAVX512VNNI ? "true" : "false");
+  o += std::string(",\"avxvnni\":") + (ec.hasAVXVNNI ? "true" : "false");
+  o += ",\"variantBench\":" + JsonQuote(ec.benchVariant);
+  o += "}";
+
+  LogMsg(std::string("[host] probe cpu=") + std::to_string(logi) +
+         " threadsDefault=" + std::to_string(ThreadsDefault()) +
+         " threadsMax=" + std::to_string(ThreadsMax()) +
+         " phys=" + std::to_string(phys) +
+         " smt=" + std::to_string(phys > 0 ? logi / phys : 0) +
+         " memMB=" + std::to_string(MemTotalMB()) +
+         " hw=" + std::to_string((int)std::thread::hardware_concurrency()));
+  return o;
+}
+
 class DomHandler : public Cb<ICoreWebView2DOMContentLoadedEventHandler> {
  public:
   HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2DOMContentLoadedEventArgs*) override {
-    
-    char b[640];
-    snprintf(b, sizeof(b),
-             "{\"type\":\"host\",\"cpu\":%d,\"threadsDefault\":%d,\"threadsMax\":%d,"
-             "\"physCores\":%d,\"memMB\":%d,\"memAvailMB\":%d,\"native\":%s,"
-             // Send persisted user engine prefs with the handshake so the page restores
-             // S.cores/S.hashMB from the source of truth instead of overwriting them with
-             // stale localStorage values (see SaveEnginePrefs). 0 = never set.
-             "\"userThreads\":%d,\"userHashMB\":%d,"
-             "\"variant\":%s,\"cpuName\":%s}",
-             CpuCount(), ThreadsDefault(), ThreadsMax(), PhysCoreCount(),
-             MemTotalMB(), MemAvailMB(),
-             nativeeng::Available() ? "true" : "false",
-             g_usrThreads.load(), nativeeng::g_usrHashMB.load(),
-             JsonQuote(nativeeng::g_variant).c_str(), JsonQuote(CpuName()).c_str());
-    LogMsg(std::string("[host] probe cpu=") + std::to_string(CpuCount()) +
-           " threadsDefault=" + std::to_string(ThreadsDefault()) +
-           " threadsMax=" + std::to_string(ThreadsMax()) +
-           " phys=" + std::to_string(PhysCoreCount()) +
-           " memMB=" + std::to_string(MemTotalMB()) +
-           " hw=" + std::to_string((int)std::thread::hardware_concurrency()));
-    PostToPage(b);
+
+    PostToPage(HostHandshakeJson());
     PostToPage(SysInfoJson());   
     
     if (g_hwnd && IsWindow(g_hwnd)) SetTimer(g_hwnd, kMainTimerSysMem, kSysMemIntervalMs, nullptr);
-    LogBoot("dom content loaded");
+                LogBoot("dom content loaded");
     FireTestHooks();
     return S_OK;
   }
@@ -4931,11 +5182,13 @@ static void FireTestHooks() {
   g_testHooksFired = true;
   
   char tv[8] = {0};
-  
-  if (GetEnvironmentVariableA("GB_TEST_BOOT_LANES", tv, sizeof(tv)) && tv[0] == '1') {
-    for (int i = 0; i < nativeeng::LANE_COUNT; i++) nativeeng::Ensure(i);
-    LogMsg("[test] GB_TEST_BOOT_LANES: lanes ensured");
+
+    char dbp[MAX_PATH] = {0};
+  if (GetEnvironmentVariableA("GB_TEST_DB_OPEN", dbp, sizeof(dbp)) && dbp[0]) {
+    DbOpFromPage("{\"engine\":1,\"op\":\"db\",\"id\":1,\"q\":{\"action\":\"open\",\"path\":" +
+                 JsonQuote(dbp) + ",\"name\":\"test\",\"coord\":\"\",\"rule\":0}}");
   }
+
   if (GetEnvironmentVariableA("GB_TEST_OPEN_REVIEW", tv, sizeof(tv)) && tv[0] == '1') {
     char dv[16] = {0};
     UINT delayMs = 0;
@@ -4949,6 +5202,20 @@ static void FireTestHooks() {
       PostToPage("{\"type\":\"testOpenReview\"}");
       LogMsg("[rv] test hook: asked the page to open a review window");
     }
+  }
+  memset(tv, 0, sizeof(tv));
+  if (GetEnvironmentVariableA("GB_TEST_OPEN_SETTINGS", tv, sizeof(tv)) && tv[0] == '1') {
+    OpenSetWindow();
+    LogMsg("[set] test hook: settings window opened");
+  }
+  memset(tv, 0, sizeof(tv));
+  if (GetEnvironmentVariableA("GB_TEST_SET_MINIMIZE", tv, sizeof(tv)) && tv[0] == '1') {
+    UINT delayMs = 4000;                 // the settings window prewarm lands ~1.5 s after boot
+    char dv[16] = {0};
+    if (GetEnvironmentVariableA("GB_TEST_SET_MINIMIZE_DELAY_MS", dv, sizeof(dv)) && atoi(dv) > 0)
+      delayMs = (UINT)atoi(dv);
+    SetTimer(g_hwnd, kMainTimerTestSetMin, delayMs, nullptr);
+    LogMsg("[set] test hook: minimizing the settings window in " + std::to_string(delayMs) + " ms");
   }
   memset(tv, 0, sizeof(tv));
   if (GetEnvironmentVariableA("GB_TEST_SAVE_POS", tv, sizeof(tv)) && tv[0] == '1') {
@@ -4968,10 +5235,7 @@ static void FireTestHooks() {
     LogMsg("[ai] test hook: asked the page to run the AI-vs-AI self-play walkthrough");
   }
 
-  // ★ 2026-10-16：连线链路 E2E 测试钩子（无需真实对局窗口）——
-  //   GB_TEST_OPEN_LINK=1：延时打开连线窗，页面就绪后投「我执黑 + 合成 4B4W 扫描帧」，
-  //   走真实 analyze → 引擎 ack → engineOut 推送 → 推荐落点 全链路。
-  memset(tv, 0, sizeof(tv));
+        memset(tv, 0, sizeof(tv));
   if (GetEnvironmentVariableA("GB_TEST_OPEN_LINK", tv, sizeof(tv)) && tv[0] == '1') {
     UINT delayMs = 2500;
     char dv[16] = {0};
@@ -4983,9 +5247,7 @@ static void FireTestHooks() {
     }
   }
 
-  // ★ 2026-10-17：持久化回归钩子 —— 把一段 JS 注入主页面（用于「改下拉 → 重启 → 值还在」这类
-  //   只能真机验证的场景）。只在设了 GB_TEST_EVAL 时生效，正常启动零开销。
-  {
+      {
     char ev[2048] = {0};
     if (GetEnvironmentVariableA("GB_TEST_EVAL", ev, sizeof(ev)) && ev[0] && g_webview) {
       g_webview->ExecuteScript(Utf8ToWide(ev).c_str(), nullptr);
@@ -5034,12 +5296,19 @@ class NavHandler : public Cb<ICoreWebView2NavigationCompletedEventHandler> {
   }
 };
 
+static void RecoverMainWebView();   
 class ProcFailHandler : public Cb<ICoreWebView2ProcessFailedEventHandler> {
  public:
   explicit ProcFailHandler(std::wstring url) : url_(std::move(url)) {}
   HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* e) override {
     COREWEBVIEW2_PROCESS_FAILED_KIND k = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
     if (e) e->get_ProcessFailedKind(&k);
+    if (k == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+                        LogMsg("[wv2] browser process exited - scheduling full controller rebuild");
+      g_wvFailKind.store((int)k);
+      if (g_hwnd && IsWindow(g_hwnd)) SetTimer(g_hwnd, kMainTimerRecoverWv, 300, nullptr);
+      return S_OK;
+    }
     if (k == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE ||
         k == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
       LogMsg("[wv2] render process died (kind=" + std::to_string((int)k) + ") - re-navigating");
@@ -5057,6 +5326,10 @@ static std::wstring UiBaseUrl(const char* tag) {
   if (tag && std::string(tag) == "vis") url += L"?vis=1";
   
   if (tag && std::string(tag) == "link") url += L"?link=1";
+  if (tag && std::string(tag) == "set") url += L"?set=1";
+  if (tag && std::string(tag) == "rva") url += L"?rva=1";
+  if (tag && std::string(tag) == "rvc") url += L"?rvc=1";
+  if (tag && std::string(tag) == "setrva") url += L"?set=1&rva=1";
   return url;
 }
 
@@ -5076,13 +5349,23 @@ static void SetupUiServing(ICoreWebView2* wv, const char* tag) {
   wv->add_ProcessFailed(new ProcFailHandler(base), &ptok);
 }
 
-// （前向声明：定义在 EnvHandler 之前，但 CtlHandler 里就要用）
 static void HardenWebviewSettings(ICoreWebView2* wv, const char* tag);
 
 class CtlHandler : public Cb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler> {
  public:
   HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller* ctl) override {
-    if (FAILED(hr) || !ctl) { LogMsg("[wv2] controller creation failed"); return S_OK; }
+    if (FAILED(hr) || !ctl) {
+      LogMsg("[wv2] controller creation failed");
+                  static int s_retry = 0;
+      if (s_retry < 3 && g_hwnd && IsWindow(g_hwnd)) {
+        s_retry++;
+        LogMsg("[wv2] retry controller creation #" + std::to_string(s_retry) + "/3 in 1.2s");
+        SetTimer(g_hwnd, kMainTimerRetryCtl, 1200, nullptr);
+      } else {
+        LogMsg("[wv2] controller creation failed permanently");
+      }
+      return S_OK;
+    }
     g_controller = ctl;
     ctl->AddRef();
     ctl->get_CoreWebView2(&g_webview);
@@ -5103,30 +5386,37 @@ class CtlHandler : public Cb<ICoreWebView2CreateCoreWebView2ControllerCompletedH
       EventRegistrationToken ptok = {};
       g_webview->add_PermissionRequested(new PermHandler(), &ptok);
       
+#ifdef GB_REVIEW_APP
+      SetupUiServing(g_webview, "rva");
+#else
       SetupUiServing(g_webview, "wv2");
+#endif
       LogBoot("controller ready");
+#ifdef GB_REVIEW_APP
+      
+      g_webview->Navigate(MainNavUrl(UiBaseUrl("rva").c_str()).c_str());
+      LogMsg("[wv2] navigated to " + WideToUtf8(MainNavUrl(UiBaseUrl("rva").c_str())));
+#else
       g_webview->Navigate(MainNavUrl(UiBaseUrl(nullptr).c_str()).c_str());
       LogMsg("[wv2] navigated to " + WideToUtf8(MainNavUrl(UiBaseUrl(nullptr).c_str())));   
+#endif
     }
     
     SetWebviewBg(ctl, g_uiBg);
+                    if (GbPageSplashMode()) {
+            SetWebviewBgTransparent(ctl);
+      LayoutWebView();
+      ctl->put_IsVisible(TRUE);
+      LogMsg("[ui] page-splash mode (transparent webview, no popup cover)");
+      return S_OK;
+    }
+    ctl->put_IsVisible(FALSE);          LayoutWebView();
+    ShowSplashLayer();
     ctl->put_IsVisible(TRUE);
-    LayoutWebView();
     return S_OK;
   }
 };
 
-// ★ 2026-10-16（用户：「Webview 渲染进程使用最新最科学的渲染方式」）：
-//   WebView2 的三类「科学渲染 / 不节流」开关。以前 CreateCoreWebView2EnvironmentWithOptions
-//   第 3 参是 nullptr ⇒ 完全走 Chromium 默认：桌面应用里默认值恰恰是最差的一组 ——
-//   （1）被遮挡/最小化的窗口会被判定为 occluded/backgrounded，渲染进程降优先级、定时器
-//       被节流到 1Hz 甚至冻结。本程序的主界面经常被「连线选框窗 / 识别窗 / 复盘窗」盖住，
-//       bridge.js 的 60ms 轮询、waitForMove 的 5ms 轮询一旦被节流 ⇒ 引擎明明在算、
-//       页面却读不到输出 = 用户报的「引擎连不上 / 迟迟不评估」。
-//   （2）canvas 曲线/棋盘走软件光栅，引擎吃满 CPU 时界面明显掉帧。
-//   这里显式关掉节流、开 GPU 光栅 + 零拷贝，并禁掉 Windows 原生遮挡计算（该特性会暂停
-//   被遮窗口的画面提交，对「叠加窗压在主窗上」这种布局是纯负作用）。
-//   另可用 GB_WV2_ARGS 环境变量整体覆盖（排查用），或 GB_WV2_ARGS_EXTRA 追加。
 static std::wstring GbWv2BrowserArgs() {
   auto getenvW = [](const char* n) -> std::wstring {
     char b[2048] = {0};
@@ -5134,28 +5424,29 @@ static std::wstring GbWv2BrowserArgs() {
     return (n2 > 0 && n2 < sizeof(b)) ? Utf8ToWide(std::string(b, n2)) : std::wstring();
   };
   std::wstring over = getenvW("GB_WV2_ARGS");
-  // GB_WV2_ARGS=none ⇒ 显式「不带任何附加参数」（排查用；空值会被 Windows 当成未设置）
-  if (_wcsicmp(over.c_str(), L"none") == 0) return L"";
+    if (_wcsicmp(over.c_str(), L"none") == 0) return L"";
   if (!over.empty()) return over;
-  // 注意：Chromium 只认**最后一个** --enable-features / --disable-features，
-  //       所以每类只能出现一次（多特性用逗号连）。
-  std::wstring a =
-      L"--disable-background-timer-throttling"          // setInterval/setTimeout 不被降频
-      L" --disable-backgrounding-occluded-windows"      // 被遮挡也保持正常优先级
-      L" --disable-renderer-backgrounding"              // 后台/遮挡不降渲染优先级
-      L" --disable-features=CalculateNativeWinOcclusion" // 遮挡不暂停画面提交
-      L" --enable-gpu-rasterization"                    // GPU 光栅（棋盘/曲线更顺）
-      L" --enable-zero-copy"                            // 零拷贝合成
-      L" --enable-features=CanvasOopRasterization"      // canvas 走 OOP 光栅
-      L" --ignore-gpu-blocklist";                       // 别因驱动版本号被降级到软渲染
+      std::wstring a =
+      L"--disable-background-timer-throttling"                L" --disable-backgrounding-occluded-windows"            L" --disable-renderer-backgrounding"                    L" --disable-features=CalculateNativeWinOcclusion";       {
+    MEMORYSTATUSEX ms = {}; ms.dwLength = sizeof(ms);
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    bool lowRes = false;
+    if (GlobalMemoryStatusEx(&ms))
+      lowRes = (ms.ullTotalPhys < (8ull << 30)) || (si.dwNumberOfProcessors < 4);
+    if (!lowRes)
+      a += L" --enable-gpu-rasterization"                          L" --enable-zero-copy"                                  L" --enable-features=CanvasOopRasterization";   }
+  a +=
+                  L" --no-first-run --no-default-browser-check"
+      L" --disable-background-networking --disable-component-update --disable-sync"
+      L" --disable-default-apps --disable-breakpad --disable-crash-reporter"
+      L" --metrics-recording-only --disable-domain-reliability"
+      L" --disable-client-side-phishing-detection";
   std::wstring extra = getenvW("GB_WV2_ARGS_EXTRA");
   if (!extra.empty()) { a += L" "; a += extra; }
   return a;
 }
 
-// ICoreWebView2EnvironmentOptions 的最小实现（只用来塞 AdditionalBrowserArguments）。
-// ★ TargetCompatibleBrowserVersion 必须给一个**低于本机运行时**的值：给高了会让
-//   环境创建直接失败（整套 UI 起不来），给低了只是「不排除任何已装运行时」。
 class EnvOptions : public ICoreWebView2EnvironmentOptions {
  public:
   explicit EnvOptions(std::wstring args) : m_args(std::move(args)) {}
@@ -5208,16 +5499,55 @@ class EnvOptions : public ICoreWebView2EnvironmentOptions {
   std::wstring m_args;
 };
 
-// 每个 WebView2 都套一遍：统一「关掉不需要的内建 UI/交互 + 保持工程化缩放口径」。
-// 只加**不会改变现有交互**的项：状态栏、右键菜单、缩放、捏合、滑动导航、自动填充、
-// 拖放文件、内建错误页。刻意**不**动 AreBrowserAcceleratorKeysEnabled（关了会连
-// Ctrl+C 一起废掉，「复制代码」按钮的键盘通路就没了）。
+class NavGuardHandler : public Cb<ICoreWebView2NavigationStartingEventHandler> {
+ public:
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*,
+                                   ICoreWebView2NavigationStartingEventArgs* e) override {
+    if (!e) return S_OK;
+    LPWSTR uriW = nullptr;
+    std::wstring u;
+    if (SUCCEEDED(e->get_Uri(&uriW)) && uriW) {
+      u = uriW;
+      CoTaskMemFree(uriW);
+    }
+    bool allowed = (u.rfind(L"https://gbcalc.test/", 0) == 0) ||
+                   (u == L"https://gbcalc.test") || (u == L"about:blank");
+    if (!allowed) {
+      e->put_Cancel(TRUE);
+      LogMsg("[nav] blocked navigation -> " + WideToUtf8(u).substr(0, 160));
+    }
+    return S_OK;
+  }
+};
+
+class NewWinGuardHandler : public Cb<ICoreWebView2NewWindowRequestedEventHandler> {
+ public:
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*,
+                                   ICoreWebView2NewWindowRequestedEventArgs* e) override {
+    if (!e) return S_OK;
+    LPWSTR uriW = nullptr;
+    std::wstring u;
+    if (SUCCEEDED(e->get_Uri(&uriW)) && uriW) {
+      u = uriW;
+      CoTaskMemFree(uriW);
+    }
+    e->put_Handled(TRUE);
+    if (u.rfind(L"https://gbcalc.test/", 0) != 0 &&
+        (u.rfind(L"https://", 0) == 0 || u.rfind(L"http://", 0) == 0)) {
+      ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    LogMsg("[nav] new-window request handled: " + WideToUtf8(u).substr(0, 160));
+    return S_OK;
+  }
+};
+
 static void HardenWebviewSettings(ICoreWebView2* wv, const char* tag) {
   if (!wv) return;
   ICoreWebView2Settings* st = nullptr;
   if (FAILED(wv->get_Settings(&st)) || !st) return;
   st->put_IsStatusBarEnabled(FALSE);
   st->put_AreDefaultContextMenusEnabled(FALSE);
+      st->put_AreDevToolsEnabled(FALSE);
   ICoreWebView2Settings3* st3 = nullptr;
   if (SUCCEEDED(st->QueryInterface(__uuidof(ICoreWebView2Settings3), (void**)&st3)) && st3) {
     st3->put_IsZoomControlEnabled(FALSE);
@@ -5240,22 +5570,30 @@ static void HardenWebviewSettings(ICoreWebView2* wv, const char* tag) {
     st6->Release();
   }
   st->Release();
+  EventRegistrationToken navTok = {};
+  wv->add_NavigationStarting(new NavGuardHandler(), &navTok);
+  EventRegistrationToken newWinTok = {};
+  wv->add_NewWindowRequested(new NewWinGuardHandler(), &newWinTok);
   LogMsg(std::string("[wv2] ") + (tag ? tag : "?") + " settings hardened (throttle-free render)");
 }
 
 class EnvHandler : public Cb<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler> {
  public:
+  explicit EnvHandler(bool allowFallback) : m_allowFallback(allowFallback) {}
   HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Environment* env) override {
     if (FAILED(hr) || !env) {
       char hrbuf[24] = {0};
       sprintf_s(hrbuf, "0x%08X", (unsigned)hr);
+                  if (m_allowFallback) {
+        LogMsg(std::string("[wv2] env create with args failed hr=") + hrbuf +
+               " -> retry with defaults");
+        HRESULT hr2 = CreateCoreWebView2EnvironmentWithOptions(
+            nullptr, WebView2UserDataDir().c_str(), nullptr, new EnvHandler(false));
+        if (SUCCEEDED(hr2)) return S_OK;
+        sprintf_s(hrbuf, "0x%08X", (unsigned)hr2);
+      }
       LogMsg(std::string("[wv2] environment creation failed - is WebView2 Runtime installed? hr=") + hrbuf);
-      // ★ 2026-10-13（用户：「确保在其他电脑都可以正常且顺利的运行（Windows 10 以上）」）：
-      //   旧代码只写一行日志就 return —— 在没装 WebView2 运行时的机器上（Win10 精简版 /
-      //   LTSC / 从未装过 Edge），用户只会看到一个空白死窗口，既不知道发生了什么也不知道
-      //   怎么修；安装程序里点「否」跳过运行时检测也会走到这里。这里给一个明确的中英双语
-      //   提示 + 一键打开官方下载页（与安装脚本 MeterGomokuLink.iss 用的是同一个链接）。
-      static const wchar_t* kUrl = L"https://go.microsoft.com/fwlink/p/?LinkId=2124703";
+                                    static const wchar_t* kUrl = L"https://go.microsoft.com/fwlink/p/?LinkId=2124703";
       std::wstring msg =
           L"本软件需要「Microsoft Edge WebView2 运行时」。\n"
           L"Windows 11 及绝大多数 Windows 10 已随 Edge 预装，本机未检测到。\n\n"
@@ -5265,7 +5603,7 @@ class EnvHandler : public Cb<ICoreWebView2CreateCoreWebView2EnvironmentCompleted
           L"app.\n\n";
       msg += kUrl;
       int r = MessageBoxW(g_hwnd, msg.c_str(),
-                          L"Meter Gomoku - 缺少 WebView2 运行时 / WebView2 Runtime missing",
+                          GB_BRAND_NAME L" - 缺少 WebView2 运行时 / WebView2 Runtime missing",
                           MB_ICONERROR | MB_YESNO | MB_SETFOREGROUND);
       if (r == IDYES)
         ShellExecuteW(nullptr, L"open", kUrl, nullptr, nullptr, SW_SHOWNORMAL);
@@ -5274,9 +5612,7 @@ class EnvHandler : public Cb<ICoreWebView2CreateCoreWebView2EnvironmentCompleted
     g_env = env;
     env->AddRef();
     LogBoot("wv2 env ready");
-    // ★ 2026-10-16：把真正在跑的 WebView2 运行时版本记进日志 —— 「最新最科学的渲染方式」
-    //   这件事必须可证：日志里能直接看到渲染内核版本，而不是靠猜。
-    {
+            {
       LPWSTR bv = nullptr;
       if (SUCCEEDED(env->get_BrowserVersionString(&bv)) && bv) {
         LogMsg("[wv2] runtime " + WideToUtf8(bv));
@@ -5287,7 +5623,35 @@ class EnvHandler : public Cb<ICoreWebView2CreateCoreWebView2EnvironmentCompleted
     env->CreateCoreWebView2Controller(g_hwnd, new CtlHandler());
     return S_OK;
   }
+ private:
+  bool m_allowFallback;
 };
+
+static void RecoverMainWebView() {
+  if (!g_hwnd || !IsWindow(g_hwnd)) return;
+  int kind = g_wvFailKind.exchange(-1);
+  if (kind < 0) return;
+  static DWORD lastRecover = 0;
+  DWORD now = GetTickCount();
+  if (lastRecover && now - lastRecover < 3000) return;
+  lastRecover = now;
+  if (kind == (int)COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+    LogMsg("[wv2] browser process exited -> rebuild environment/controller");
+    if (g_webview) { g_webview->Release(); g_webview = nullptr; }
+    if (g_controller) { g_controller->Release(); g_controller = nullptr; }
+    if (g_env) { g_env->Release(); g_env = nullptr; }
+    HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
+        nullptr, WebView2UserDataDir().c_str(), nullptr, new EnvHandler(true));
+    if (FAILED(hr)) {
+      char b[48] = {0};
+      sprintf_s(b, "0x%08X", (unsigned)hr);
+      LogMsg(std::string("[wv2] recovery env create failed hr=") + b);
+    }
+  } else {
+    LogMsg("[wv2] render/gpu process exited -> reload page");
+    if (g_webview) g_webview->Reload();
+  }
+}
 
 static std::wstring UiFile() {
   wchar_t tmp[MAX_PATH] = {0};
@@ -5348,48 +5712,88 @@ static void SaveUiPrefs(const std::string& s) {
 // which Chromium commits lazily (~5s) while the app terminates the WebView2 child on exit,
 // so the write was lost (observed: set 5 -> restart read back 3). engineConfig reaches the
 // host synchronously, so writing here bypasses that async commit entirely.
-// Format: `threads|hashMB` (ASCII; 0 = no preference for that field). Kept in %TEMP%, next
-// to GomokuTrainer.ui, so no write permission is needed inside the exe directory.
-static std::wstring EnginePrefFile() {
+// EnginePrefFile: the host gets the message synchronously, so writing here beats the page's
+// lazily-committed localStorage. Format: `interval|gray|blackOff|whiteOff|blackPct|whitePct`.
+static std::wstring LinkRecogPrefFile() {
   wchar_t tmp[MAX_PATH] = {0};
   GetTempPathW(MAX_PATH, tmp);
-  return Join(std::wstring(tmp), L"GomokuTrainer.engine");
+  return Join(std::wstring(tmp), L"GomokuTrainer.linkrecog");
 }
 
-static void LoadEnginePrefs() {
-  FILE* f = _wfopen(EnginePrefFile().c_str(), L"rb");
+static void ClampLinkRecog(int& interval, int& gray, int& blackOff, int& whiteOff,
+                           int& blackPct, int& whitePct) {
+  auto clamp = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+  interval = clamp(interval, 40, 2000);     gray     = clamp(gray, 0, 255);
+  blackOff = clamp(blackOff, 0, 255);
+  whiteOff = clamp(whiteOff, 0, 255);
+  blackPct = clamp(blackPct, 0, 100);
+  whitePct = clamp(whitePct, 0, 100);
+}
+
+static std::string LinkRecogJson() {
+  char b[256];
+  snprintf(b, sizeof(b),
+           "{\"interval\":%d,\"gray_offset\":%d,\"black_offset\":%d,"
+           "\"white_offset\":%d,\"black_percent\":%d,\"white_percent\":%d}",
+           g_syncInterval.load(), g_syncGray.load(), g_syncBlackOff.load(),
+           g_syncWhiteOff.load(), g_syncBlackPct.load(), g_syncWhitePct.load());
+  return std::string(b);
+}
+
+static void LoadLinkRecogPrefs() {
+  FILE* f = _wfopen(LinkRecogPrefFile().c_str(), L"rb");
   if (!f) return;
-  char buf[64] = {0};
+  char buf[96] = {0};
   size_t n = fread(buf, 1, sizeof(buf) - 1, f);
   fclose(f);
-  int t = 0, h = 0;
-  if (sscanf(buf, "%d|%d", &t, &h) < 1) return;
-  if (t > 0) g_usrThreads.store(t);            // g_usrThreads lives in the anonymous namespace
-  if (h > 0) nativeeng::g_usrHashMB.store(h);  // g_usrHashMB lives in namespace nativeeng
-  LogMsg("[engine] loaded user engine prefs: threads=" + std::to_string(t) +
-         " hashMB=" + std::to_string(h));
+  int iv = 200, gr = 50, bo = 96, wo = 96, bp = 33, wp = 33;
+  if (n == 0 || sscanf(buf, "%d|%d|%d|%d|%d|%d", &iv, &gr, &bo, &wo, &bp, &wp) < 1) return;
+  ClampLinkRecog(iv, gr, bo, wo, bp, wp);
+  g_syncInterval.store(iv);
+  g_syncGray.store(gr);
+  g_syncBlackOff.store(bo);
+  g_syncWhiteOff.store(wo);
+  g_syncBlackPct.store(bp);
+  g_syncWhitePct.store(wp);
+  LogMsg("[link] loaded recog prefs: " + LinkRecogJson());
 }
 
-static void SaveEnginePrefs(int threads, int hashMB) {
-  // 0 = "no new preference for this field": keep the stored value, never overwrite it with 0.
-  if (threads <= 0 || hashMB <= 0) {
-    int pt = 0, ph = 0;
-    FILE* r = _wfopen(EnginePrefFile().c_str(), L"rb");
-    if (r) {
-      char buf[64] = {0};
-      size_t n = fread(buf, 1, sizeof(buf) - 1, r);
-      fclose(r);
-      sscanf(buf, "%d|%d", &pt, &ph);
-    }
-    if (threads <= 0) threads = pt;
-    if (hashMB <= 0) hashMB = ph;
-  }
-  if (threads <= 0 && hashMB <= 0) return;
-  std::string line = std::to_string(threads > 0 ? threads : 0) + "|" +
-                     std::to_string(hashMB > 0 ? hashMB : 0);
-  FILE* f = _wfopen(EnginePrefFile().c_str(), L"wb");
+static void SaveLinkRecogPrefs() {
+  std::string line = std::to_string(g_syncInterval.load()) + "|" +
+                     std::to_string(g_syncGray.load()) + "|" +
+                     std::to_string(g_syncBlackOff.load()) + "|" +
+                     std::to_string(g_syncWhiteOff.load()) + "|" +
+                     std::to_string(g_syncBlackPct.load()) + "|" +
+                     std::to_string(g_syncWhitePct.load());
+  FILE* f = _wfopen(LinkRecogPrefFile().c_str(), L"wb");
   if (!f) return;
   fwrite(line.data(), 1, line.size(), f);
+  fflush(f);                        // flush now: survives a hard kill
+  fclose(f);
+}
+
+static std::wstring LinkRecogSlotsFile() {
+  wchar_t tmp[MAX_PATH] = {0};
+  GetTempPathW(MAX_PATH, tmp);
+  return Join(std::wstring(tmp), L"GomokuTrainer.linkrecog.slots");
+}
+
+static std::string ReadLinkRecogSlots() {
+  FILE* f = _wfopen(LinkRecogSlotsFile().c_str(), L"rb");
+  if (!f) return std::string("[]");
+  std::string out;
+  char buf[4096];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+  fclose(f);
+  size_t p = out.find_first_not_of(" \r\n\t");
+  if (p == std::string::npos || out[p] != '[') return std::string("[]");     return out;
+}
+
+static void WriteLinkRecogSlots(const std::string& blob) {
+  FILE* f = _wfopen(LinkRecogSlotsFile().c_str(), L"wb");
+  if (!f) return;
+  fwrite(blob.data(), 1, blob.size(), f);
   fflush(f);                        // flush now: survives a hard kill
   fclose(f);
 }
@@ -5402,6 +5806,30 @@ static void ApplyDarkTitleBar(HWND h, bool dark) {
   }
 }
 
+static void DisableDwmTransitions(HWND h) {
+  if (!h || !IsWindow(h)) return;
+  BOOL on = TRUE;
+  DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &on, sizeof(on));
+}
+
+static void EnableDwmTransitions(HWND h) {
+  if (!h || !IsWindow(h)) return;
+  BOOL off = FALSE;
+  DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off));
+}
+static std::vector<HWND> g_transPending;
+static void CALLBACK TransRestoreProc(HWND, UINT, UINT_PTR id, DWORD) {
+  for (size_t i = 0; i < g_transPending.size(); i++) EnableDwmTransitions(g_transPending[i]);
+  g_transPending.clear();
+  KillTimer(nullptr, id);
+}
+static void EnableTransitionsSoon(HWND h) {
+  if (!h || !IsWindow(h)) return;
+  bool first = g_transPending.empty();
+  g_transPending.push_back(h);
+  if (first) SetTimer(nullptr, 0x5452, 420, TransRestoreProc);
+}
+
 static void SetWebviewBg(ICoreWebView2Controller* ctl, COLORREF c) {
   if (!ctl) return;
   ICoreWebView2Controller2* c2 = nullptr;
@@ -5411,13 +5839,39 @@ static void SetWebviewBg(ICoreWebView2Controller* ctl, COLORREF c) {
   c2->Release();
 }
 
-static void RevealMainPage() {
-  g_mainPageShown = true;
-  if (g_controller) g_controller->put_IsVisible(TRUE);
-  if (g_hwnd && IsWindow(g_hwnd)) InvalidateRect(g_hwnd, nullptr, TRUE);
+static void SetWebviewBgTransparent(ICoreWebView2Controller* ctl) {
+  if (!ctl) return;
+  ICoreWebView2Controller2* c2 = nullptr;
+  if (FAILED(ctl->QueryInterface(__uuidof(ICoreWebView2Controller2), (void**)&c2)) || !c2) return;
+  COREWEBVIEW2_COLOR col = { 0, 0, 0, 0 };
+  c2->put_DefaultBackgroundColor(col);
+  c2->Release();
 }
 
-static const wchar_t* kBrandName = L"Meter Gomoku";   
+static bool GbPageSplashMode() {
+  char b[8] = {0};
+  return GetEnvironmentVariableA("GB_SPLASH_PAGE", b, sizeof(b)) && b[0] == '1';
+}
+
+static void RevealMainPage() {
+  if (g_mainPageShown) return;                    
+  g_mainPageShown = true;
+  if (g_hwnd && IsWindow(g_hwnd)) {
+    KillTimer(g_hwnd, kMainTimerRevealSettle);
+    KillTimer(g_hwnd, kMainTimerRevealFallback);
+  }
+      HideSplashLayer();
+  if (g_controller) g_controller->put_IsVisible(TRUE);
+  if (g_hwnd && IsWindow(g_hwnd)) InvalidateRect(g_hwnd, nullptr, TRUE);
+      if (!g_splashLayer && g_hwnd && IsWindow(g_hwnd))
+    SetTimer(g_hwnd, kMainTimerPrewarmAll, kMainPrewarmDelayMs, nullptr);
+}
+
+#ifdef GB_REVIEW_APP
+static const wchar_t* kBrandName = GB_BRAND_NAME L" Review";
+#else
+static const wchar_t* kBrandName = GB_BRAND_NAME;
+#endif
 
 static const wchar_t* kBrandNameRv = L"Gomoku Review";
 
@@ -5468,30 +5922,115 @@ static void PaintSplash(HWND h, bool pageShown, const wchar_t* brand) {
     HGDIOBJ old = SelectObject(dc, f);
     SetBkMode(dc, TRANSPARENT);
     
-    const wchar_t* kMeter = L"Meter";
-    size_t mlen = wcslen(kMeter);
-    bool hasMeter = (wcsncmp(brand, kMeter, mlen) == 0 && brand[mlen] == L' ');
-    const wchar_t* rest = hasMeter ? (brand + mlen) : brand;   
+    const wchar_t* kAccent = GB_BRAND_ACCENT;
+    size_t alen = wcslen(kAccent);
+    bool hasAccent = (wcsncmp(brand, kAccent, alen) == 0 && brand[alen] == L' ');
+    const wchar_t* rest = hasAccent ? (brand + alen) : brand;   
     SIZE sm = { 0, 0 }, sr = { 0, 0 };
-    GetTextExtentPoint32W(dc, kMeter, (int)mlen, &sm);
+    GetTextExtentPoint32W(dc, kAccent, (int)alen, &sm);
     GetTextExtentPoint32W(dc, rest, (int)wcslen(rest), &sr);
     RECT rc2;
     GetClientRect(h, &rc2);
     
-    int totalW = hasMeter ? (sm.cx + sr.cx) : sr.cx;
+    int totalW = hasAccent ? (sm.cx + sr.cx) : sr.cx;
     int tx = rc2.left + ((rc2.right - rc2.left) - totalW) / 2;
     int ty = rc2.top + ((rc2.bottom - rc2.top) - sr.cy) / 2;
-    if (hasMeter) {
+    if (hasAccent) {
       SetTextColor(dc, RGB(0x3d, 0x9b, 0xd6));                 
-      TextOutW(dc, tx, ty, kMeter, (int)mlen);
+      TextOutW(dc, tx, ty, kAccent, (int)alen);
     }
     SetTextColor(dc, BrandFg());
-    if (hasMeter) tx += sm.cx;   
+    if (hasAccent) tx += sm.cx;   
     TextOutW(dc, tx, ty, rest, (int)wcslen(rest));
     SelectObject(dc, old);
     DeleteObject(f);
   }
   EndPaint(h, &ps);
+}
+
+static LRESULT CALLBACK SplashLayerProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+  switch (m) {
+    case WM_CREATE:
+      DisableDwmTransitions(h);                         return 0;
+    case WM_ERASEBKGND:
+      return 1;                                      case WM_PAINT:
+      PaintSplash(h, false, kBrandName);                return 0;
+    case WM_NCHITTEST:
+      return HTTRANSPARENT;                           case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    case WM_GETDLGCODE:
+      return DLGC_STATIC;
+    default:
+      break;
+  }
+  return DefWindowProcW(h, m, w, l);
+}
+
+static void SplashLayerPlace() {
+  if (!g_splashLayer || !IsWindow(g_splashLayer) || !g_hwnd || !IsWindow(g_hwnd)) return;
+  RECT cr;
+  GetClientRect(g_hwnd, &cr);
+  if (cr.right <= 0 || cr.bottom <= 0) return;
+  POINT pt = { cr.left, cr.top };
+  ClientToScreen(g_hwnd, &pt);
+    SetWindowPos(g_splashLayer, g_hwnd, pt.x, pt.y, cr.right - cr.left, cr.bottom - cr.top,
+               SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+static void ShowSplashLayer() {
+  if (!g_hwnd || !IsWindow(g_hwnd)) return;
+  RECT rc;
+  GetClientRect(g_hwnd, &rc);
+  if (rc.right <= 0 || rc.bottom <= 0) return;
+  if (g_splashLayer && IsWindow(g_splashLayer)) {
+    SplashLayerPlace();
+    InvalidateRect(g_splashLayer, nullptr, FALSE);
+    return;
+  }
+  static bool s_reg = false;
+  if (!s_reg) {
+    WNDCLASSEXW sc = {};
+    sc.cbSize = sizeof(sc);
+    sc.lpfnWndProc = SplashLayerProc;
+    sc.hInstance = g_hInst;
+    sc.lpszClassName = L"GbSplashLayer";
+    sc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    sc.hbrBackground = nullptr;
+    if (RegisterClassExW(&sc)) s_reg = true;
+  }
+  POINT pt = { 0, 0 };
+  ClientToScreen(g_hwnd, &pt);
+        g_splashLayer = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                                  L"GbSplashLayer", L"",
+                                  WS_POPUP | WS_VISIBLE,
+                                  pt.x, pt.y, rc.right, rc.bottom,
+                                  g_hwnd, nullptr, g_hInst, nullptr);
+  if (!g_splashLayer) { LogMsg("[ui] splash layer create failed"); return; }
+  g_splashAlpha = 255;
+  SetLayeredWindowAttributes(g_splashLayer, 0, (BYTE)g_splashAlpha, LWA_ALPHA);
+  SplashLayerPlace();
+  UpdateWindow(g_splashLayer);                         if (g_hwnd && IsWindow(g_hwnd))
+    SetTimer(g_hwnd, kMainTimerSplashTop, kMainSplashTopIntervalMs, nullptr);
+  LogMsg("[ui] splash layer on (top-level popup above the webview)");
+}
+
+static void HideSplashLayer() {
+  if (g_hwnd && IsWindow(g_hwnd)) KillTimer(g_hwnd, kMainTimerSplashTop);
+  if (!g_splashLayer || !IsWindow(g_splashLayer)) { g_splashLayer = nullptr; return; }
+  if (g_splashAlpha >= 255) g_splashAlpha = 255;
+  if (g_hwnd && IsWindow(g_hwnd))
+    SetTimer(g_hwnd, kMainTimerSplashFade, kMainSplashFadeStepMs, nullptr);
+  LogMsg("[ui] splash layer fading out");
+}
+
+static void FinishSplashLayer() {
+  if (g_hwnd && IsWindow(g_hwnd)) KillTimer(g_hwnd, kMainTimerSplashFade);
+  if (g_splashLayer && IsWindow(g_splashLayer)) DestroyWindow(g_splashLayer);
+  g_splashLayer = nullptr;
+  g_splashAlpha = 255;
+  LogMsg("[ui] splash layer off");
+  EnableTransitionsSoon(g_hwnd);         if (g_hwnd && IsWindow(g_hwnd))
+    SetTimer(g_hwnd, kMainTimerPrewarmAll, kMainPrewarmDelayMs, nullptr);
 }
 
 static const wchar_t* kRvCls = L"GbCalcReview";
@@ -5553,6 +6092,7 @@ static void ShowReviewWindow() {
   g_rvShown = true;
   ShowWindow(g_rvHwnd, SW_SHOWNORMAL);
   SetForegroundWindow(g_rvHwnd);
+  EnableTransitionsSoon(g_rvHwnd);
   LogMsg("[rv] review window shown");
 }
 
@@ -5647,6 +6187,10 @@ class RvMsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
     if (s.find("\"closeReview\"") != std::string::npos) {
       LogMsg("[rv] page asked to close the review window");
       if (g_rvHwnd) PostMessageW(g_rvHwnd, WM_CLOSE, 0, 0);
+      return S_OK;
+    }
+    if (s.find("\"saveSgf\"") != std::string::npos) {
+      SaveSgfFromPage(s, g_rvHwnd);
       return S_OK;
     }
     if (s.find("\"savePng\"") != std::string::npos) {
@@ -5756,6 +6300,7 @@ static void CreateReviewWindow() {
   g_rvCreating = true;
   g_rvShown = false;
   g_rvPageReady = false;
+    DisableDwmTransitions(g_rvHwnd);
   LogMsg("[rv] review window created (independent top-level window)");
   LogMsg("[rv] window kept hidden until the page reports ready (no black flash)");
   g_env->CreateCoreWebView2Controller(g_rvHwnd, new RvCtlHandler());
@@ -5796,6 +6341,225 @@ static void OpenReviewWindow(const std::string& recordJson) {
     ShowReviewWindow();
   }
 }
+
+static std::wstring RvcWinPosFile() {
+  wchar_t tmp[MAX_PATH] = {0};
+  GetTempPathW(MAX_PATH, tmp);
+  return Join(std::wstring(tmp), L"GomokuReviewChart.pos");
+}
+static void PostToChartPage(const std::string& json) {
+  if (!g_rvcWebview) { g_rvcPending = json; return; }
+  std::wstring w = Utf8ToWide(json);
+  g_rvcWebview->PostWebMessageAsJson(w.c_str());
+}
+static void LayoutRvcWebView() {
+  if (!g_rvcController || !g_rvcHwnd) return;
+  RECT r;
+  GetClientRect(g_rvcHwnd, &r);
+  g_rvcController->put_Bounds(r);
+}
+static void SaveRvcWinPos() {
+  if (!g_rvcHwnd || IsIconic(g_rvcHwnd)) return;
+  WINDOWPLACEMENT wp = {};
+  wp.length = sizeof(wp);
+  if (!GetWindowPlacement(g_rvcHwnd, &wp)) return;
+  FILE* f = _wfopen(RvcWinPosFile().c_str(), L"wb");
+  if (!f) return;
+  fwrite(&wp, 1, sizeof(wp), f);
+  fclose(f);
+}
+static void ShowChartWindow() {
+  if (!g_rvcHwnd) return;
+  if (IsIconic(g_rvcHwnd)) ShowWindow(g_rvcHwnd, SW_RESTORE);
+  if (!g_rvcShown) {
+    g_rvcShown = true;
+    ShowWindow(g_rvcHwnd, SW_SHOWNORMAL);
+    EnableTransitionsSoon(g_rvcHwnd);
+  }
+  SetForegroundWindow(g_rvcHwnd);
+  LogMsg("[rvc] chart window shown");
+}
+static void RevealRvcPage() {
+  if (g_rvcController) g_rvcController->put_IsVisible(TRUE);
+  if (g_rvcHwnd && IsWindow(g_rvcHwnd)) InvalidateRect(g_rvcHwnd, nullptr, TRUE);
+}
+static LRESULT CALLBACK RvcWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+  switch (m) {
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_PAINT:
+      PaintSplash(h, g_rvcPageReady, GB_BRAND_NAME L" Chart");
+      return 0;
+    case WM_SIZE:
+      LayoutRvcWebView();
+      return 0;
+    case WM_GETMINMAXINFO: {
+      MINMAXINFO* mm = (MINMAXINFO*)l;
+      int mw = GbPx(h, 680), mh = GbPx(h, 340);
+      GbClampToWorkArea(h, mw, mh);
+      mm->ptMinTrackSize.x = mw;
+      mm->ptMinTrackSize.y = mh;
+      return 0;
+    }
+    case WM_CLOSE:
+      SaveRvcWinPos();
+      DestroyWindow(h);
+      return 0;
+    case WM_DESTROY:
+      SaveRvcWinPos();
+      if (g_rvcController) { g_rvcController->Release(); g_rvcController = nullptr; }
+      if (g_rvcWebview) { g_rvcWebview->Release(); g_rvcWebview = nullptr; }
+      g_rvcHwnd = nullptr;
+      g_rvcCreating = false;
+      g_rvcPageReady = false;
+      g_rvcShown = false;
+      g_rvcPending.clear();
+      LogMsg("[rvc] chart window destroyed");
+            if (!g_rvcClosingAll && g_hwnd && IsWindow(g_hwnd))
+        PostToPage("{\"type\":\"chartClosed\"}");
+      g_rvcClosingAll = false;
+      return 0;
+    default:
+      break;
+  }
+  return DefWindowProcW(h, m, w, l);
+}
+class RvcMsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
+ public:
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*,
+                                   ICoreWebView2WebMessageReceivedEventArgs* e) override {
+    LPWSTR raw = nullptr;
+    if (FAILED(e->get_WebMessageAsJson(&raw)) || !raw) return S_OK;
+    std::string s = WideToUtf8(raw);
+    CoTaskMemFree(raw);
+    if (s.find("\"ready\"") != std::string::npos) {
+      g_rvcPageReady = true;
+      ApplyDarkTitleBar(g_rvcHwnd, g_uiDark);
+      SetWindowTextW(g_rvcHwnd, kRvcTitle);
+      RevealRvcPage();
+      SetRvBackground(JsonStrAfter(s, "\"bg\":"));
+      if (!g_rvcPending.empty()) {
+        std::string p = g_rvcPending;
+        g_rvcPending.clear();
+        PostToChartPage(p);
+      }
+      if (!g_chartSnap.empty()) PostToChartPage(g_chartSnap);
+            ShowChartWindow();
+      if (g_hwnd && IsWindow(g_hwnd)) PostToPage("{\"type\":\"chartReady\"}");
+      return S_OK;
+    }
+    if (s.find("\"chartPin\"") != std::string::npos) {
+      bool on = s.find("\"on\":true") != std::string::npos;
+      if (g_rvcHwnd)
+        SetWindowPos(g_rvcHwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      return S_OK;
+    }
+    if (s.find("\"chartCmd\"") != std::string::npos) {
+            if (g_hwnd && IsWindow(g_hwnd)) PostToPage(s);
+      return S_OK;
+    }
+    if (s.find("\"closeChart\"") != std::string::npos) {
+      if (g_rvcHwnd) PostMessageW(g_rvcHwnd, WM_CLOSE, 0, 0);
+      return S_OK;
+    }
+    return S_OK;
+  }
+};
+class RvcCtlHandler : public Cb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler> {
+ public:
+  HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller* ctl) override {
+    g_rvcCreating = false;
+    if (FAILED(hr) || !ctl || !g_rvcHwnd) {
+      LogMsg("[rvc] controller creation failed");
+      return S_OK;
+    }
+    g_rvcController = ctl;
+    ctl->AddRef();
+    ctl->get_CoreWebView2(&g_rvcWebview);
+    if (!g_rvcWebview) return S_OK;
+    g_rvcWebview->AddRef();
+    HardenWebviewSettings(g_rvcWebview, "rvc");
+    SetupUiServing(g_rvcWebview, "rvc");
+    EventRegistrationToken tok = {};
+    g_rvcWebview->add_WebMessageReceived(new RvcMsgHandler(), &tok);
+    g_rvcWebview->Navigate(UiBaseUrl("rvc").c_str());
+    SetWebviewBg(ctl, g_uiBg);
+    ctl->put_IsVisible(FALSE);
+    LayoutRvcWebView();
+    LogMsg("[rvc] navigated to calc.html?rvc=1");
+    return S_OK;
+  }
+};
+static void CreateChartWindow() {
+  if (g_rvcHwnd || g_rvcCreating || !g_env) return;
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = RvcWndProc;
+  wc.hInstance = g_hInst;
+  wc.lpszClassName = kRvcCls;
+  wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+  wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+  wc.hIcon = LoadIconW(g_hInst, MAKEINTRESOURCEW(1));
+  wc.hIconSm = LoadIconW(g_hInst, MAKEINTRESOURCEW(1));
+  RegisterClassExW(&wc);
+
+  int w = GbPx(nullptr, 1120), h = GbPx(nullptr, 540);
+  int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
+  bool placed = false;
+  {
+    FILE* f = _wfopen(RvcWinPosFile().c_str(), L"rb");
+    if (f) {
+      WINDOWPLACEMENT wp = {};
+      if (fread(&wp, 1, sizeof(wp), f) == sizeof(wp) && wp.length == sizeof(wp)) {
+        RECT r = wp.rcNormalPosition;
+        x = r.left; y = r.top;
+        w = r.right - r.left; h = r.bottom - r.top;
+        placed = true;
+      }
+      fclose(f);
+    }
+  }
+  RECT work = {0, 0, 0, 0};
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  if (!placed && g_hwnd) {
+    RECT mw = {0, 0, 0, 0};
+    GetWindowRect(g_hwnd, &mw);
+    x = mw.left + GbPx(nullptr, 40);
+    y = mw.top + GbPx(nullptr, 120);
+  }
+  if (w > work.right - work.left) w = work.right - work.left;
+  if (h > work.bottom - work.top) h = work.bottom - work.top;
+  if (x < work.left) x = work.left;
+  if (y < work.top) y = work.top;
+  if (x + w > work.right) x = work.right - w;
+  if (y + h > work.bottom) y = work.bottom - h;
+
+  g_rvcHwnd = CreateWindowExW(0, kRvcCls, kRvcTitle,
+                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                              x, y, w, h, nullptr, nullptr, g_hInst, nullptr);
+  if (!g_rvcHwnd) { LogMsg("[rvc] CreateWindowEx failed"); return; }
+  g_rvcCreating = true;
+  g_rvcShown = false;
+  g_rvcPageReady = false;
+  DisableDwmTransitions(g_rvcHwnd);
+  ShowChartWindow();    LogMsg("[rvc] chart window created");
+  g_env->CreateCoreWebView2Controller(g_rvcHwnd, new RvcCtlHandler());
+}
+static void OpenChartWindow() {
+  if (!g_env) { LogMsg("[rvc] open ignored: webview env not ready"); return; }
+  if (g_rvcHwnd) {
+    ShowChartWindow();
+    if (g_rvcPageReady && !g_chartSnap.empty()) PostToChartPage(g_chartSnap);
+    if (g_hwnd && IsWindow(g_hwnd)) PostToPage("{\"type\":\"chartReady\"}");
+    return;
+  }
+  CreateChartWindow();
+}
+static void CloseChartWindow() {
+  if (!g_rvcHwnd) return;
+  g_rvcClosingAll = true;
+  DestroyWindow(g_rvcHwnd);  }
 
 static const wchar_t* kVisCls = L"GbCalcVis";
 static const wchar_t* kVisTitle = L"识图 · Gomoku Vision";
@@ -5838,6 +6602,7 @@ static void ShowVisWindow() {
   g_visShown = true;
   ShowWindow(g_visHwnd, SW_SHOWNORMAL);
   SetForegroundWindow(g_visHwnd);
+  EnableTransitionsSoon(g_visHwnd);
   LogMsg("[vis] vision window shown");
 }
 static void RevealVisPage() {
@@ -5929,6 +6694,7 @@ class VisMsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
         PostToVisPage(p);
       }
       ShowVisWindow();
+                  PostToVisPage("{\"type\":\"visRecog\",\"recog\":" + VisRecogJson() + "}");
       return S_OK;
     }
     
@@ -5937,6 +6703,22 @@ class VisMsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
       return S_OK;
     }
     
+                    if (s.find("\"visRecogPreview\"") != std::string::npos) {
+      int gr = JsonIntAfter(s, "\"gray_offset\":");    if (gr < 0) gr = g_visRcGray.load();
+      int bo = JsonIntAfter(s, "\"black_offset\":");   if (bo < 0) bo = g_visRcBlackOff.load();
+      int wo = JsonIntAfter(s, "\"white_offset\":");   if (wo < 0) wo = g_visRcWhiteOff.load();
+      int bp = JsonIntAfter(s, "\"black_percent\":");  if (bp < 0) bp = g_visRcBlackPct.load();
+      int wp = JsonIntAfter(s, "\"white_percent\":");  if (wp < 0) wp = g_visRcWhitePct.load();
+      ClampVisRecog(gr, bo, wo, bp, wp);
+      g_visRcGray.store(gr);
+      g_visRcBlackOff.store(bo);
+      g_visRcWhiteOff.store(wo);
+      g_visRcBlackPct.store(bp);
+      g_visRcWhitePct.store(wp);
+      SaveVisRecogPrefs();
+      return S_OK;
+    }
+
     if (s.find("\"openImage\"") != std::string::npos) {
       OpenImageFromPage(s);
       return S_OK;
@@ -6057,6 +6839,7 @@ static void CreateVisWindow() {
   g_visCreating = true;
   g_visShown = false;
   g_visPageReady = false;
+  DisableDwmTransitions(g_visHwnd);
   LogMsg("[vis] vision window created (independent top-level window)");
   LogMsg("[vis] window kept hidden until the page reports ready (no black flash)");
   g_env->CreateCoreWebView2Controller(g_visHwnd, new VisCtlHandler());
@@ -6091,7 +6874,6 @@ static bool g_linkCreating = false, g_linkShown = false, g_linkPageReady = false
 
 static std::atomic<bool> g_linkAuto(false);         
 static std::atomic<int>  g_linkClicks(1);           
-static RECT g_mainRectBeforeLink = {0, 0, 0, 0};    
 
 static std::wstring LinkWinPosFile() {
   wchar_t tmp[MAX_PATH] = { 0 };
@@ -6106,6 +6888,11 @@ static void PostToLinkPage(const std::string& json) {
 static void PostToLinkPageSoon(const std::string& json) {
   OutboxPush(g_outboxLink, json);     
   if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, kMsgFlushOutbox, 0, 0);
+}
+static void PostToSetPage(const std::string& json) {
+  if (!g_setWebview) return;
+  std::wstring w = Utf8ToWide(json);
+  g_setWebview->PostWebMessageAsJson(w.c_str());
 }
 static void LayoutLinkWebView() {
   if (!g_linkController || !g_linkHwnd) return;
@@ -6128,6 +6915,7 @@ static void ShowLinkWindow() {
   g_linkShown = true;
   ShowWindow(g_linkHwnd, SW_SHOWNORMAL);
   SetForegroundWindow(g_linkHwnd);
+  EnableTransitionsSoon(g_linkHwnd);
   MarkerRaiseTopmost(g_linkHwnd);      
   LogMsg("[link] link window shown");
 }
@@ -6147,28 +6935,6 @@ static void SetLinkBackground(const std::string& hex) {
   c2->Release();
 }
 
-static void ApplyMainLinkAspect(bool on) {
-  if (!g_hwnd || !IsWindow(g_hwnd)) return;
-  if (on) {
-    if (g_mainRectBeforeLink.right > g_mainRectBeforeLink.left) return;   
-    GetWindowRect(g_hwnd, &g_mainRectBeforeLink);
-    LONG hgt = g_mainRectBeforeLink.bottom - g_mainRectBeforeLink.top;
-    LONG wid = (LONG)((double)hgt * 1.16 + 0.5);
-    RECT work = { 0, 0, 0, 0 };
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    if (wid > work.right - work.left) wid = work.right - work.left;
-    SetWindowPos(g_hwnd, nullptr, g_mainRectBeforeLink.left, g_mainRectBeforeLink.top,
-                 wid, hgt, SWP_NOZORDER);
-    LogMsg("[link] main window -> 1.16:1 (w=" + std::to_string(wid) + " h=" + std::to_string(hgt) + ")");
-  } else if (g_mainRectBeforeLink.right > g_mainRectBeforeLink.left) {
-    SetWindowPos(g_hwnd, nullptr,
-                 g_mainRectBeforeLink.left, g_mainRectBeforeLink.top,
-                 g_mainRectBeforeLink.right - g_mainRectBeforeLink.left,
-                 g_mainRectBeforeLink.bottom - g_mainRectBeforeLink.top, SWP_NOZORDER);
-    LogMsg("[link] main window restored");
-    g_mainRectBeforeLink = { 0, 0, 0, 0 };
-  }
-}
 
 static HWND g_fsWnd = nullptr;                 
 static RECT g_fsRect = {0, 0, 0, 0};           
@@ -6876,11 +7642,7 @@ static void LselApplyRegion(HWND h) {
   GetWindowRect(h, &wr);
   int top = wr.top + LSEL_TITLE_H;
   if (wr.right - wr.left < 120 || wr.bottom - top < 120) return;
-  // ★ 2026-10-13 回退（用户：「寻棋盘算法，自动功能跟随昨天 23 点左右的那一版」）：
-  //   小框（< 屏幕 1/3）几乎肯定没框住整个棋盘 —— 切到「自动寻盘」，让扫描区扩到整屏
-  //   再自动收紧到 ±0.6 格（自动保持开启，以后再开框也走同一条路）。这段是 10-12 22:09
-  //   加的，属于 23:00 那一版的行为；本轮的改动把它删掉了，是退步，现在照原样补回来。
-  {
+          {
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
     if ((wr.right - wr.left) < sw / 3 || (wr.bottom - top) < sh / 3) {
       g_lselAuto = true;
@@ -7147,9 +7909,7 @@ static void StartLinkFrame() {
     y = wa.top + (wa.bottom - wa.top - h) / 2;
   }
   LselOpenAt(x, y, w, h);
-  // ★ 2026-10-13 回退：开着「自动」重新开框时，先跑一遍全屏寻盘，让框自己收紧到棋盘上，
-  //   而不是拿上一次的旧区域去扫。同属 23:00 那一版的行为（10-12 22:09 加的）。
-  if (g_lselAuto) {
+      if (g_lselAuto) {
     LselSetAutoScanRegion();
     StartLinkScanLoop();
     LogMsg("[link] frame reopened with auto on -> fullscreen board-search");
@@ -7275,6 +8035,15 @@ static void LinkScanTick() {
     }
   }
   if (!excl.empty()) body += ",\"exclude\":[" + excl + "]";
+              {
+    char sb[256];
+    snprintf(sb, sizeof(sb),
+             ",\"algo\":\"sync\",\"recog\":{\"gray_offset\":%d,\"black_offset\":%d,"
+             "\"white_offset\":%d,\"black_percent\":%d,\"white_percent\":%d}",
+             g_syncGray.load(), g_syncBlackOff.load(), g_syncWhiteOff.load(),
+             g_syncBlackPct.load(), g_syncWhitePct.load());
+    body += sb;
+  }
   body += "}";
 
   int code = 0;
@@ -7305,8 +8074,18 @@ static void LinkScanTick() {
     if (pB != std::string::npos) blkS = resp.substr(pB, 80);
     size_t pW = resp.find("\"white\"");
     if (pW != std::string::npos) whtS = resp.substr(pW, 80);
+                    const char* reader = (resp.find("\"sync\": true") != std::string::npos ||
+                          resp.find("\"sync\":true") != std::string::npos) ? "sync" : "adaptive";
+    int rMs = JsonIntAfter(resp, "sync_read_ms");
+    int cRead = JsonIntAfter(resp, "sync_cells_read");
+    int cReuse = JsonIntAfter(resp, "sync_cells_reused");
+    const char* hit = (resp.find("\"sync_frame_hit\": true") != std::string::npos ||
+                       resp.find("\"sync_frame_hit\":true") != std::string::npos) ? "1" : "0";
     LogMsg(std::string("[link-scan] code=") + std::to_string(code) + " found=" +
-           (foundG ? "true" : "false") + " resp=" + resp.substr(0, 60) +
+           (foundG ? "true" : "false") + " reader=" + reader +
+           " hit=" + hit + " read=" + std::to_string(rMs) + "ms" +
+           " cells=" + std::to_string(cRead) + "/" + std::to_string(cRead + (cReuse > 0 ? cReuse : 0)) +
+           " resp=" + resp.substr(0, 60) +
            " |B:" + blkS + " |W:" + whtS);
   }
   bool ok = (code == 200 && resp.size() > 2 && resp[0] == '{' &&
@@ -7609,8 +8388,8 @@ static void StartLinkScanLoop() {
         
         else if (!g_lselAuto &&
                  (g_scanRegion.right > g_scanRegion.left &&
-                  g_scanRegion.bottom > g_scanRegion.top)) period = 200;
-        
+                  g_scanRegion.bottom > g_scanRegion.top))
+          period = g_syncInterval.load();           
         else if (g_linkMissStreak.load() >= 3) period = 1000;
         
         else if (g_lselAuto) period = 150;
@@ -7885,18 +8664,11 @@ static LRESULT CALLBACK LinkWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       SaveLinkWinPos();
       LselClose();                              
       if (g_linkSession.exchange(false)) {
-        ApplyMainLinkAspect(false);             
         PostToPageSoon("{\"type\":\"linkOn\",\"on\":false}");
         
         PostToPageSoon("{\"type\":\"linkClosed\"}");
       }
       
-      // ★ 2026-10-16：连线关闭 → engineOut 恢复投主页面，推送后端按历史状态恢复。
-      g_engineOutToLink = false;
-      g_pushEngineOut = g_pushEverOn.load();
-      nativeeng::ClearLaneLines();
-      LogMsg(std::string("[link] engine lanes -> main page (push backend ") +
-             (g_pushEngineOut.load() ? "resumed" : "stayed off") + ")");
       if (g_linkController) { g_linkController->Release(); g_linkController = nullptr; }
       if (g_linkWebview) { g_linkWebview->Release(); g_linkWebview = nullptr; }
       g_linkHwnd = nullptr;
@@ -7920,20 +8692,29 @@ class LinkMsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
     if (FAILED(e->get_WebMessageAsJson(&raw)) || !raw) return S_OK;
     std::string s = WideToUtf8(raw);
     CoTaskMemFree(raw);
-    
+
+    // (4.47) the link page posts settingsPatch as well: relay it to EVERY window like the
+    // settings window's own patches (main / link echo / review / vision / settings)
+    if (s.find("\"settingsPatch\"") != std::string::npos) {
+      std::string patch = JsonStrAfterDecoded(s, "\"patch\":");
+      if (!patch.empty()) {
+        std::string msg = "{\"type\":\"setSync\",\"patch\":" + patch + "}";
+        PostToPageSoon(msg);
+        PostToLinkPageSoon(msg);
+        PostToRvPageSoon(msg);
+        PostToVisPageSoon(msg);
+        if (g_setWebview) g_setWebview->PostWebMessageAsJson(Utf8ToWide(msg).c_str());
+      }
+      return S_OK;
+    }
+
     {
       LPWSTR raw2 = nullptr;
       if (SUCCEEDED(e->TryGetWebMessageAsString(&raw2)) && raw2) {
         std::string t = WideToUtf8(raw2);
         CoTaskMemFree(raw2);
-        // ★ 2026-10-17：WebView2 的 TryGetWebMessageAsString 只对「以**字符串**形式发出」的
-        //   消息成功，即页面必须 postMessage(JSON.stringify(o))。页面若直接
-        //   postMessage({...})（对象消息），这里取到的是空串 ⇒ 下面整条 { } 分支被跳过
-        //   ⇒ 消息**静默丢弃**。实测事故：bridge.js 的 bridgeDiag 就是这么被丢的，
-        //   LINK_ACK_TIMEOUT / LINK_ENG_STATUS / LINK_BOOT_GUARD / LINK_TT_RESET /
-        //   LINK_EVAL_FAIL 等 15 个诊断点一个都到不了日志。
-        //   兜底：t 为空时改用 AsJson 形式（s）—— 此时它正好是干净的 JSON 对象文本。
-        if (t.empty() && !s.empty() && s[0] == '{') t = s;
+                                        //   LINK_ACK_TIMEOUT / LINK_ENG_STATUS / LINK_BOOT_GUARD / LINK_TT_RESET /
+                        if (t.empty() && !s.empty() && s[0] == '{') t = s;
         if (!t.empty() && t[0] == '{') {
           
           if (t.find("\"type\":\"autodrop\"") != std::string::npos) {
@@ -7952,44 +8733,13 @@ class LinkMsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
             return S_OK;
           }
           
-          // ★ 2026-10-16：连线页引擎通道（与主窗口 MsgHandler 同口径）——
-          //   status/ensure/cmd/reset 统一交 HandlePageCmd，ack 投回连线页。
-          //   之前这里缺分支，连线页所有引擎命令被静默丢弃（页面 10s 超时 →
-          //   boot 失败 → analyze 永久挂起 → 无评估、无蓝色落点）。
-          if (t.find("\"engine\"") != std::string::npos && t.find("\"op\":") != std::string::npos) {
-            std::string op   = JsonStrAfter(t, "\"op\":");
-            std::string lane = JsonStrAfter(t, "\"lane\":");
-            int id = atoi(t.c_str() + (t.find("\"id\":") == std::string::npos
-                                         ? 0 : t.find("\"id\":") + 5));
-            auto cmds = JsonStrArray(t, "\"cmds\":");
-            int resT = 0, resH = 0;
-            std::vector<std::string> busyNames;
-            {
-              size_t rp = t.find("\"res\":{");
-              if (rp != std::string::npos) {
-                std::string r = t.substr(rp);
-                resT = (r.find("\"t\":\"full\"") != std::string::npos) ? 1
-                     : (r.find("\"t\":\"plan\"") != std::string::npos) ? 2 : 0;
-                resH = (r.find("\"h\":\"claim\"") != std::string::npos) ? 1 : 0;
-                busyNames = JsonStrArray(r, "\"busy\":");
-              }
-            }
-            int idx = nativeeng::LaneIndex(lane);
-            // ★ 2026-10-16：诊断日志 —— 记录连线页发来的原始批次（\n → ⏎，便于排查批次损坏）
-            for (size_t ci = 0; ci < cmds.size(); ++ci) {
-              std::string vis = cmds[ci];
-              std::string::size_type vp = 0;
-              while ((vp = vis.find('\n', vp)) != std::string::npos) { vis.replace(vp, 1, "\xE2\x8F\x8E"); vp += 3; }
-              if (vis.size() > 160) vis = vis.substr(0, 160) + "...";
-              LogMsg("[link] cmd[" + std::to_string(ci) + "] len=" + std::to_string(cmds[ci].size()) + " <" + vis + ">");
-            }
-            std::string ack = nativeeng::HandlePageCmd(op, idx, cmds, id, resT, resH, busyNames);
-            PostToLinkPageSoon(ack);
-            LogMsg("[link] engine cmd op=" + op + " lane=" + lane +
-                   " n=" + std::to_string(cmds.size()));
+                    if (t.find("\"engine\"") != std::string::npos && t.find("\"op\":") != std::string::npos) {
+            std::string op = JsonStrAfter(t, "\"op\":");
+            int id = JsonIntAfter(t, "\"id\":");
+            eng::HandleOp(op, id, t, true);
             return S_OK;
           }
-          
+
           if (t.find("\"type\":\"adPipeOk\"") != std::string::npos) {
             int id = 0;
             if (t.find("\"pipe\":\"sendinput\"") != std::string::npos) id = 2;
@@ -8094,12 +8844,61 @@ class LinkMsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
         g_linkPending.clear();
         PostToLinkPage(p);
       }
+            PostToLinkPage("{\"type\":\"linkRecog\",\"recog\":" + LinkRecogJson() + "}");
+                  PostToLinkPage("{\"type\":\"linkRecogSlots\",\"json\":" + JsonQuote(ReadLinkRecogSlots()) + "}");
+      LogMsg("[link] recog slots backfilled: " + std::to_string(ReadLinkRecogSlots().size()) + " bytes");
       ShowLinkWindow();
       return S_OK;
     }
     
     if (s.find("\"linkSelect\"") != std::string::npos) {
       PostMessageW(g_hwnd, kMsgLinkSelect, 0, 0);
+      return S_OK;
+    }
+    
+                                                auto lkApplyRecog = [](const std::string& js, bool persist) {
+      int iv = JsonIntAfter(js, "\"interval\":");        if (iv < 0) iv = g_syncInterval.load();
+      int gr = JsonIntAfter(js, "\"gray_offset\":");     if (gr < 0) gr = g_syncGray.load();
+      int bo = JsonIntAfter(js, "\"black_offset\":");    if (bo < 0) bo = g_syncBlackOff.load();
+      int wo = JsonIntAfter(js, "\"white_offset\":");    if (wo < 0) wo = g_syncWhiteOff.load();
+      int bp = JsonIntAfter(js, "\"black_percent\":");   if (bp < 0) bp = g_syncBlackPct.load();
+      int wp = JsonIntAfter(js, "\"white_percent\":");   if (wp < 0) wp = g_syncWhitePct.load();
+      ClampLinkRecog(iv, gr, bo, wo, bp, wp);
+      g_syncInterval.store(iv);
+      g_syncGray.store(gr);
+      g_syncBlackOff.store(bo);
+      g_syncWhiteOff.store(wo);
+      g_syncBlackPct.store(bp);
+      g_syncWhitePct.store(wp);
+      if (persist) SaveLinkRecogPrefs();
+      g_linkRescanSoon.store(true);            g_linkFastLeft.store(3);               };
+
+                                if (s.find("\"linkRecogSlots\"") != std::string::npos) {
+      std::string blob = JsonStrAfter(s, "\"json\":");
+      size_t bp = blob.find_first_not_of(" \r\n\t");
+      if (bp != std::string::npos && blob[bp] == '[' && blob.size() <= 64 * 1024) {
+        WriteLinkRecogSlots(blob);
+        LogMsg("[link] recog slots saved: " + std::to_string(blob.size()) + " bytes");
+      } else if (!blob.empty()) {
+        LogMsg("[link] recog slots rejected (payload size " + std::to_string(blob.size()) + ")");
+      }
+      return S_OK;
+    }
+
+    if (s.find("\"linkRecogPreview\"") != std::string::npos) {
+      lkApplyRecog(s, true);                  LogMsg("[link] recog live: " + LinkRecogJson());
+      return S_OK;
+    }
+
+    if (s.find("\"linkRecogCancel\"") != std::string::npos) {
+      lkApplyRecog(s, true);                  LogMsg("[link] recog reverted to: " + LinkRecogJson());
+      return S_OK;
+    }
+
+        if (s.find("\"linkRecogCfg\"") != std::string::npos) {
+      lkApplyRecog(s, true);
+      PostToLinkPage("{\"type\":\"linkRecog\",\"recog\":" + LinkRecogJson() + "}");
+      LogMsg("[link] recog cfg applied: " + LinkRecogJson());
       return S_OK;
     }
     
@@ -8230,7 +9029,7 @@ static void CreateLinkWindow() {
   RECT work = { 0, 0, 0, 0 };
   SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
   
-  const int kLinkCssW = 304, kLinkCssH = 712;
+        const int kLinkCssW = 304, kLinkCssH = 712;
   if (g_hwnd) {
     
     cw = GbPx(g_hwnd, kLinkCssW); ch = GbPx(g_hwnd, kLinkCssH);   
@@ -8273,6 +9072,7 @@ static void CreateLinkWindow() {
   }
   g_linkCreating = true;
   g_linkShown = false;
+  DisableDwmTransitions(g_linkHwnd);
   g_linkPageReady = false;
   LogMsg("[link] link window created (no maximize, bounded resize)");
 #ifndef WDA_EXCLUDEFROMCAPTURE
@@ -8285,20 +9085,12 @@ static void CreateLinkWindow() {
 static void OpenLinkWindow() {
   LogMsg("[link] openLink requested");
   PrewarmVisionServiceAsync();                 
-  nativeeng::Ensure(0);                        
+  eng::Init();
   bool firstOpen = !g_linkSession.exchange(true);
   if (firstOpen) {
-    ApplyMainLinkAspect(true);                 
     PostToPageSoon("{\"type\":\"linkOn\",\"on\":true}");
   }
   
-  // ★ 2026-10-16：连线页是纯推送消费方（bridge.js 无轮询）。连线会话期间推送保持
-  //   开启、engineOut 改投连线页；关闭连线时在 WM_DESTROY 恢复投主页面。
-  g_engineOutToLink = true;
-  g_pushEngineOut = true;
-  g_pushEverOn = true;
-  nativeeng::ClearLaneLines();
-  LogMsg("[link] engine lanes -> link page (push routed to link, buffers cleared)");
   
   g_scanRegion.left = g_scanRegion.top = g_scanRegion.right = g_scanRegion.bottom = 0;
   g_lselGrown = false;
@@ -8319,13 +9111,22 @@ static void OpenLinkWindow() {
   
 }
 
+#ifdef GB_REVIEW_APP
+static const wchar_t* kCls = L"GbCalcReviewApp";
+static const wchar_t* kTitle = GB_BRAND_REVIEW_TITLE;
+#else
 static const wchar_t* kCls = L"GbCalcHost";
-static const wchar_t* kTitle = L"Meter Gomoku";   
+static const wchar_t* kTitle = GB_BRAND_NAME;
+#endif
 
 static std::wstring WinPosFile() {
   wchar_t tmp[MAX_PATH] = {0};
   GetTempPathW(MAX_PATH, tmp);
+#ifdef GB_REVIEW_APP
+  return Join(std::wstring(tmp), L"GomokuReviewApp.pos");
+#else
   return Join(std::wstring(tmp), L"GomokuTrainer.pos");
+#endif
 }
 static void SaveWinPos() {
   if (!g_hwnd || IsIconic(g_hwnd)) return;
@@ -8336,6 +9137,299 @@ static void SaveWinPos() {
   if (!f) return;
   fwrite(&wp, 1, sizeof(wp), f);
   fclose(f);
+}
+
+// ---- settings window ------------------------------------------------------------------------
+// A second top-level WebView2 window next to the main one: always 40% of the main window width
+// and exactly its height, fixed ratio (no resize, no maximise). It hosts calc.html?set=1, which
+// is the preferences panel (language / colours / which cards are shown). All state travels
+// through localStorage, so the host only has to create, follow and destroy the window.
+static const wchar_t* kSetCls = L"GbSetWin";
+static const wchar_t* kSetTitle = L"Settings";
+static const wchar_t* kBrandNameSet = L"Gomoku Settings";
+
+static void LayoutSetWebView() {
+  if (!g_setController || !g_setHwnd) return;
+  RECT r;
+  GetClientRect(g_setHwnd, &r);
+  // never hand a zero rect to the webview: early startup paths can read an empty client
+  if (!r.right || !r.bottom) {
+    static DWORD last00 = 0;
+    DWORD now00 = GetTickCount();
+    if (now00 - last00 > 500) {
+      last00 = now00;
+      RECT w = { 0, 0, 0, 0 };
+      GetWindowRect(g_setHwnd, &w);
+      char b[160];
+      snprintf(b, sizeof(b), "[set] empty client (win %ldx%ld vis=%d iconic=%d)",
+               (long)(w.right - w.left), (long)(w.bottom - w.top),
+               (int)IsWindowVisible(g_setHwnd), (int)IsIconic(g_setHwnd));
+      LogMsg(b);
+    }
+    return;
+  }
+  g_setController->put_Bounds(r);
+  static long lastW = -1, lastH = -1;
+  if (r.right != lastW || r.bottom != lastH) {
+    lastW = r.right; lastH = r.bottom;
+    char b[96];
+    snprintf(b, sizeof(b), "[set] bounds %ldx%ld", (long)r.right, (long)r.bottom);
+    LogMsg(b);
+  }
+}
+static void RevealSetPage() {
+  if (g_setController) g_setController->put_IsVisible(TRUE);
+  if (g_setHwnd && IsWindow(g_setHwnd)) InvalidateRect(g_setHwnd, nullptr, TRUE);
+}
+// Fixed-size settings window: 410 x 656 CSS px (= 0.8 x the previous 0.4-of-main-window width
+// x main-window height). Screen adaptation uses the SAME algorithm as the main window
+// (GbPx DIP->physical + GbClampToWorkArea), so it fits any resolution / DPI exactly like the
+// main UI does. Created once, never resized, never follows the main window.
+static void SetWinDesiredRect(RECT* out) {
+  RECT mr = { 0, 0, 0, 0 };
+  if (g_hwnd) GetWindowRect(g_hwnd, &mr);
+
+    int cw = GbPx(g_hwnd, 533), ch = GbPx(g_hwnd, 398);   // per-monitor DPI of the main window
+  GbClampToWorkArea(g_hwnd, cw, ch);
+
+  RECT work = { 0, 0, 0, 0 };
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+
+  int x = mr.right + 10, y = mr.top;
+  if (x + cw > work.right) x = mr.left - cw - 10;
+  if (x < work.left) x = work.left;
+  if (x + cw > work.right) x = work.right - cw;
+  y = mr.top;
+  if (y + ch > work.bottom) y = work.bottom - ch;
+  if (y < work.top) y = work.top;
+
+  out->left = x; out->top = y;
+  out->right = x + cw; out->bottom = y + ch;
+}
+static LRESULT CALLBACK SetWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+  switch (m) {
+    // NOTE: no WM_GETMINMAXINFO here - it fires during WM_NCCREATE, when GetWindowRect still
+    // returns the 24x24 default, and clamps the window to that forever. The window has no
+    // WS_THICKFRAME, so it cannot be resized by the user anyway.
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_PAINT:
+      PaintSplash(h, g_setPageReady, kBrandNameSet);
+      return 0;
+    case WM_SIZE:
+      if (w == SIZE_RESTORED || w == SIZE_MAXIMIZED) {
+        // back from the taskbar: claim the privileged (topmost) level again
+        if (!(GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+          SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+          LogMsg("[set] restored -> topmost again");
+        }
+      }
+      LayoutSetWebView();
+      return 0;
+    case WM_SYSCOMMAND:
+      if ((static_cast<UINT>(w) & 0xFFF0) == SC_MINIMIZE) {
+        // a TOPMOST window minimizes into a floating caption ABOVE the taskbar; drop the
+        // privileged level first so it lands in the taskbar like any normal window
+        SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        LogMsg("[set] minimize -> taskbar (topmost dropped)");
+      }
+      break;                     // DefWindowProc performs the actual minimize
+    case WM_CLOSE:
+                        ShowWindow(h, SW_HIDE);
+      LogMsg("[set] hidden (prewarmed resources kept for instant reopen)");
+      return 0;
+    case WM_DESTROY:
+      if (g_setController) { g_setController->Release(); g_setController = nullptr; }
+      if (g_setWebview) { g_setWebview->Release(); g_setWebview = nullptr; }
+      g_setHwnd = nullptr;
+      g_setCreating = false;
+      g_setPageReady = false;
+      LogMsg("[set] settings window destroyed");
+      return 0;
+    default:
+      break;
+  }
+  return DefWindowProcW(h, m, w, l);
+}
+
+class SetMsgHandler : public Cb<ICoreWebView2WebMessageReceivedEventHandler> {
+ public:
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*,
+                                   ICoreWebView2WebMessageReceivedEventArgs* e) override {
+    LPWSTR raw = nullptr;
+    if (FAILED(e->get_WebMessageAsJson(&raw)) || !raw) return S_OK;
+    std::string s = WideToUtf8(raw);
+    CoTaskMemFree(raw);
+    if (s.find("\"ready\"") != std::string::npos) {
+      g_setPageReady = true;
+      RevealSetPage();
+                  ScheduleRvPrewarm(kBootRvPrewarmDelayMs);
+      LogMsg("[set] page ready - review prewarm queued");
+      // engine handshake for the settings page too: the threads/hash selects need the
+      // real option lists (threadsMax / RAM-aware hash cap)
+      if (g_setWebview) {
+        g_setWebview->PostWebMessageAsJson(Utf8ToWide(HostHandshakeJson()).c_str());
+        g_setWebview->PostWebMessageAsJson(Utf8ToWide(SysInfoJson()).c_str());
+        if (!g_mainPatch.empty()) {
+          g_setWebview->PostWebMessageAsJson(
+              Utf8ToWide("{\"type\":\"mainSync\",\"patch\":" + g_mainPatch + "}").c_str());
+        }
+      }
+      return S_OK;
+    }
+    if (s.find("\"settingsClose\"") != std::string::npos) {
+      if (g_setHwnd) PostMessageW(g_setHwnd, WM_CLOSE, 0, 0);
+      return S_OK;
+    }
+    if (s.find("\"settingsPatch\"") != std::string::npos) {
+      // the settings page pushes its patch; relay it to EVERY window (settings are master:
+      // main, link, review and vision all follow immediately - and the settings window
+      // itself follows link-side changes back)
+      std::string patch = JsonStrAfterDecoded(s, "\"patch\":");
+      if (!patch.empty()) {
+        std::string msg = "{\"type\":\"setSync\",\"patch\":" + patch + "}";
+        PostToPageSoon(msg);
+        PostToLinkPageSoon(msg);
+        PostToRvPageSoon(msg);
+        PostToVisPageSoon(msg);
+        if (g_setWebview) g_setWebview->PostWebMessageAsJson(Utf8ToWide(msg).c_str());
+      }
+      return S_OK;
+    }
+    if (s.find("\"setTitle\"") != std::string::npos) {
+      std::string tx = JsonStrAfterDecoded(s, "\"txt\":");
+      if (!tx.empty() && g_setHwnd) SetWindowTextW(g_setHwnd, Utf8ToWide(tx).c_str());
+      return S_OK;
+    }
+    if (s.find("uiTheme") != std::string::npos) {
+      std::string th = JsonStrAfterDecoded(s, JKey("theme").c_str());
+      if (!th.empty() && g_setHwnd) ApplyDarkTitleBar(g_setHwnd, th != "light");
+      return S_OK;
+    }
+    return S_OK;
+  }
+};
+
+class SetCtlHandler : public Cb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler> {
+ public:
+  HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller* ctl) override {
+    g_setCreating = false;
+    if (FAILED(hr) || !ctl || !g_setHwnd) {
+      LogMsg("[set] settings controller creation failed");
+      return S_OK;
+    }
+    g_setController = ctl;
+    ctl->AddRef();
+    ctl->get_CoreWebView2(&g_setWebview);
+    if (!g_setWebview) return S_OK;
+    g_setWebview->AddRef();
+#ifdef GB_REVIEW_APP
+    
+    HardenWebviewSettings(g_setWebview, "setrva");
+    SetupUiServing(g_setWebview, "setrva");
+#else
+    HardenWebviewSettings(g_setWebview, "set");
+    SetupUiServing(g_setWebview, "set");
+#endif
+    EventRegistrationToken tok = {};
+    g_setWebview->add_WebMessageReceived(new SetMsgHandler(), &tok);
+#ifdef GB_REVIEW_APP
+    g_setWebview->Navigate(UiBaseUrl("setrva").c_str());
+#else
+    g_setWebview->Navigate(UiBaseUrl("set").c_str());
+#endif
+    SetWebviewBg(ctl, g_uiBg);
+            ctl->put_IsVisible(FALSE);
+    LayoutSetWebView();
+    // the client rect can still be empty this early: force one deferred layout pass
+    PostMessageW(g_setHwnd, WM_SIZE, 0, 0);
+    LogMsg("[set] navigated to calc.html?set=1");
+    return S_OK;
+  }
+};
+
+static void CreateSetWindow() {
+  if (g_setHwnd || g_setCreating || !g_env) return;
+  static HBRUSH setBgBrush = nullptr;                 // theme-coloured splash/backdrop (no white flash)
+  if (!setBgBrush) setBgBrush = CreateSolidBrush(g_uiBg);
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = SetWndProc;
+  wc.hInstance = g_hInst;
+  wc.lpszClassName = kSetCls;
+  wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+  wc.hbrBackground = setBgBrush;
+  wc.hIcon = LoadIconW(g_hInst, MAKEINTRESOURCEW(1));
+  wc.hIconSm = LoadIconW(g_hInst, MAKEINTRESOURCEW(1));
+  RegisterClassExW(&wc);
+
+  RECT d;
+  SetWinDesiredRect(&d);
+  DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+  // TOPMOST: the settings window is the master panel - it stays above every other window.
+  // NO owner (same as the link / vision windows): an owned window would merge into the main
+  // window's taskbar entry, but the settings panel is a second interface of its own and needs
+  // its own taskbar button (minimize/restore via the taskbar works per window).
+  g_setHwnd = CreateWindowExW(WS_EX_TOPMOST, kSetCls, kSetTitle, style,
+                              d.left, d.top, d.right - d.left, d.bottom - d.top,
+                              nullptr, nullptr, g_hInst, nullptr);
+  if (!g_setHwnd) { LogMsg("[set] CreateWindowEx failed"); return; }
+  g_setCreating = true;
+  g_setPageReady = false;
+  ApplyDarkTitleBar(g_setHwnd, g_uiDark);
+          DisableDwmTransitions(g_setHwnd);
+  LogMsg("[set] window created " + std::to_string(d.right - d.left) + "x" +
+         std::to_string(d.bottom - d.top));
+  g_env->CreateCoreWebView2Controller(g_setHwnd, new SetCtlHandler());
+}
+
+static void OpenSetWindow() {
+  if (g_setHwnd && !IsWindow(g_setHwnd)) {   // stale handle: prewarmed window died, rebuild
+    g_setHwnd = nullptr; g_setController = nullptr; g_setWebview = nullptr; g_setCreating = false;
+  }
+  if (g_setHwnd) {
+    if (IsIconic(g_setHwnd)) ShowWindow(g_setHwnd, SW_RESTORE);
+        if (g_setPageReady) RevealSetPage();
+    ShowWindow(g_setHwnd, SW_SHOWNORMAL);
+    SetForegroundWindow(g_setHwnd);
+    EnableTransitionsSoon(g_setHwnd);
+    LayoutSetWebView();
+    InvalidateRect(g_setHwnd, nullptr, FALSE);
+    return;
+  }
+  if (g_setCreating || !g_env) {
+    LogMsg("[set] open queued (window or webview2 env not ready)");
+    return;
+  }
+  CreateSetWindow();
+  if (g_setHwnd) {
+    ShowWindow(g_setHwnd, SW_SHOWNORMAL);
+    SetForegroundWindow(g_setHwnd);
+    EnableTransitionsSoon(g_setHwnd);
+  }
+}
+
+static void StartBootPrewarm() {
+  if (g_bootPrewarmStarted) return;
+  g_bootPrewarmStarted = true;
+#ifdef GB_REVIEW_APP
+  
+  return;
+#endif
+      {
+    MEMORYSTATUSEX ms = {}; ms.dwLength = sizeof(ms);
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    if (GlobalMemoryStatusEx(&ms) &&
+        (ms.ullTotalPhys < (8ull << 30) || si.dwNumberOfProcessors < 4)) {
+      LogMsg("[ui] low-resource machine: skip hidden prewarm (settings/review open on demand)");
+      return;
+    }
+  }
+  CreateSetWindow();
+  if (!g_setHwnd && g_hwnd && IsWindow(g_hwnd))
+    SetTimer(g_hwnd, kMainTimerPrewarmSet, 1500, nullptr);          ScheduleRvPrewarm(6000);
+  LogMsg("[ui] boot prewarm started (settings page first, review after it)");
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -8362,6 +9456,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       return 0;
     case WM_SIZE:
       LayoutWebView();
+            SplashLayerPlace();
+      return 0;
+    case WM_ACTIVATE:
+            if (LOWORD(w) != WA_INACTIVE) SplashLayerPlace();
+      break;
+    case WM_MOVE:
+            SplashLayerPlace();
       return 0;
     case kMsgFlushOutbox:
       
@@ -8377,32 +9478,86 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         for (size_t i = 0; i < lk.size(); ++i) PostToLinkPage(lk[i]);
       }
       return 0;
-    case kMsgEngineFlush:
-      
-      g_engineFlushPending = false;
-      nativeeng::FlushToPage();
-      return 0;
     case WM_TIMER:
       
+      if (w == kMainTimerClipWatch) {
+        if (!g_clipWatchOn) { KillTimer(h, kMainTimerClipWatch); return 0; }
+        DWORD seq = GetClipboardSequenceNumber();
+        if (seq == g_clipWatchSeq) return 0;
+        g_clipWatchSeq = seq;
+        std::wstring txt = ReadClipboardText();
+        if (!txt.empty() && txt != g_clipWatchLast) {
+          g_clipWatchLast = txt;
+          std::string kind = (g_clipWatchTarget == 2) ? "clip" : "batchClip";
+          PostToPage("{\"type\":\"" + kind + "\",\"text\":" +
+                     JsonQuote(WideToUtf8(txt)) + ",\"auto\":true}");
+        }
+        return 0;
+      }
+      if (w == kMainTimerSplashTop) {
+                if (!g_mainPageShown && g_splashLayer && IsWindow(g_splashLayer))
+          SplashLayerPlace();
+        else
+          KillTimer(h, kMainTimerSplashTop);
+        return 0;
+      }
+      if (w == kMainTimerRevealFallback) {
+        KillTimer(h, kMainTimerRevealFallback);
+        if (!g_mainPageShown) {
+          LogMsg("[ui] painted signal missing -> reveal on fallback");
+          RevealMainPage();
+        }
+        return 0;
+      }
+      if (w == kMainTimerSplashFade) {
+                if (!g_splashLayer || !IsWindow(g_splashLayer)) {
+          KillTimer(h, kMainTimerSplashFade);
+          g_splashLayer = nullptr;
+          return 0;
+        }
+        g_splashAlpha -= kMainSplashFadeStep;
+        if (g_splashAlpha <= 0) { FinishSplashLayer(); return 0; }
+        SetLayeredWindowAttributes(g_splashLayer, 0, (BYTE)g_splashAlpha, LWA_ALPHA);
+        return 0;
+      }
+      if (w == kMainTimerRevealSettle) {
+                KillTimer(h, kMainTimerRevealSettle);
+        if (!g_mainPageShown) RevealMainPage();
+        return 0;
+      }
+      if (w == kMainTimerPrewarmAll) {
+                        KillTimer(h, kMainTimerPrewarmAll);
+        StartBootPrewarm();
+        return 0;
+      }
+      if (w == kMainTimerRetryCtl) {
+        KillTimer(h, kMainTimerRetryCtl);
+        if (!g_webview && g_env && IsWindow(h))
+          g_env->CreateCoreWebView2Controller(h, new CtlHandler());
+        return 0;
+      }
+      if (w == kMainTimerRecoverWv) {
+        KillTimer(h, kMainTimerRecoverWv);
+        RecoverMainWebView();
+        return 0;
+      }
       if (w == kMainTimerReload) {
         KillTimer(h, kMainTimerReload);
         if (g_mainPageShown) return 0;
-        // ★ 2026-10-16：自愈之前先取证 —— 每次看到沉默都记一条「渲染进程到底活没活」。
-        //   这是把「约五成随机沉默」变成可定位问题的关键一步（以前只有一句 still silent）。
-        if (g_webview) g_webview->ExecuteScript(Utf8ToWide(kSilentProbeJs).c_str(), new MainProbeHandler());
+                        if (g_webview) g_webview->ExecuteScript(Utf8ToWide(kSilentProbeJs).c_str(), new MainProbeHandler());
         if (g_mainReloads < 2 && g_webview) {
           g_mainReloads++;
           LogMsg("[ui] main page still silent - re-navigating (self heal #" +
                  std::to_string(g_mainReloads) + "/2)");
+#ifdef GB_REVIEW_APP
+          g_webview->Navigate(MainNavUrl(UiBaseUrl("rva").c_str()).c_str());
+#else
           g_webview->Navigate(MainNavUrl(UiBaseUrl(nullptr).c_str()).c_str());
+#endif
           SetTimer(h, kMainTimerReload, 8000, nullptr);
           return 0;
         }
-        // ★ 2026-10-16：重导航两次仍沉默 ⇒ 换一个渲染进程（重建 WebView2 控制器）。
-        //   实测「页面沉默」时渲染进程是可以完全不工作的（探针无回话），此时重导航
-        //   救不回来，只有重建控制器能拿到新的渲染进程。以前走到这里直接
-        //   RevealMainPage() ⇒ 用户看到永久白屏（丢进待办的那个产品级风险）。
-        if (g_mainCtrlRebuilds < 2 && g_env && g_hwnd) {
+                                        if (g_mainCtrlRebuilds < 2 && g_env && g_hwnd) {
           g_mainCtrlRebuilds++;
           LogMsg("[ui] 页面始终无 ready ⇒ 重建 WebView2 控制器（换渲染进程）#" +
                  std::to_string(g_mainCtrlRebuilds) + "/2");
@@ -8424,7 +9579,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         OutboxDrain(g_outboxPage, pg);
         OutboxDrain(g_outboxRv, rv);
         OutboxDrain(g_outboxLink, lk);
-        for (size_t i = 0; i < pg.size(); ++i) PostToPage(pg[i]);
+        for (size_t i = 0; i < pg.size(); ++i) {
+          if (pg[i].find("\"dbResult\"") != std::string::npos ||
+              pg[i].find("\"dbMarks\"") != std::string::npos) {
+            LogMsg("[db] outbox -> page: " + pg[i].substr(0, 180));
+          }
+          PostToPage(pg[i]);
+        }
         for (size_t i = 0; i < rv.size(); ++i) PostToRvPage(rv[i]);
         for (size_t i = 0; i < lk.size(); ++i) PostToLinkPage(lk[i]);
         return 0;
@@ -8433,6 +9594,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       if (w == kMainTimerHook) {
         KillTimer(h, kMainTimerHook);
         FireTestHooks();
+        return 0;
+      }
+
+      if (w == kMainTimerTestSetMin) {
+        KillTimer(h, kMainTimerTestSetMin);
+        if (g_setHwnd && IsWindow(g_setHwnd)) {
+          PostMessageW(g_setHwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+          LogMsg("[set] test hook: SC_MINIMIZE posted");
+        } else {
+          LogMsg("[set] test hook: settings window is not there yet");
+        }
         return 0;
       }
       
@@ -8463,6 +9635,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         PrewarmReviewWindow();
         return 0;
       }
+
+      if (w == kMainTimerPrewarmSet) {
+        KillTimer(h, kMainTimerPrewarmSet);
+        // pre-create the settings window (hidden) so the first open is instant
+        if (!g_setHwnd && !g_setCreating) { CreateSetWindow(); LogMsg("[set] prewarmed at boot"); }
+        return 0;
+      }
       
       if (w == kRvTimerTestOpen) {
         KillTimer(h, kRvTimerTestOpen);
@@ -8476,8 +9655,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
       }
 
-      // ★ 2026-10-16：连线链路 E2E 测试钩子的两段定时器。
-      if (w == kMainTimerTestLink) {
+            if (w == kMainTimerTestLink) {
         KillTimer(h, kMainTimerTestLink);
         LogMsg("[test] GB_TEST_OPEN_LINK: opening link window");
         OpenLinkWindow();
@@ -8490,9 +9668,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
           SetTimer(h, kMainTimerTestLinkScan, 2000, nullptr);
           return 0;
         }
-        // 我执黑 + 合成 4B4W 扫描帧（黑先、无五连）→ 触发真实 analyze 链路。
-        // setSide 是切换语义：若上次会话已持久化 side=0，发一次反而取消 —— 连发两次保证终态=黑。
-        PostToLinkPageSoon("{\"type\":\"setSide\",\"v\":0}");
+                        PostToLinkPageSoon("{\"type\":\"setSide\",\"v\":0}");
         PostToLinkPageSoon("{\"type\":\"setSide\",\"v\":0}");
         std::string fake =
           "{\"type\":\"scan\",\"data\":{\"ok\":true,\"found\":true,\"size\":15,"
@@ -8502,27 +9678,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
           "\"white\":[{\"x\":7,\"y\":8},{\"x\":8,\"y\":9},{\"x\":9,\"y\":7},{\"x\":10,\"y\":10}]}}";
         PostToLinkPageSoon(fake);
         LogMsg("[test] link fake scan posted (4B4W, side=black)");
-        // ★ 2026-10-17：连线窗持久化回归钩子 —— 连线窗的卡片固定/布局只能在这里验证。
-        {
+                {
           char lev[2048] = {0};
           if (GetEnvironmentVariableA("GB_TEST_EVAL_LINK", lev, sizeof(lev)) && lev[0] && g_linkWebview) {
             g_linkWebview->ExecuteScript(Utf8ToWide(lev).c_str(), nullptr);
             LogMsg("[test] GB_TEST_EVAL_LINK injected (" + std::to_string(strlen(lev)) + " chars)");
           }
         }
-        // ★ 2026-10-16 回归探针（GB_TEST_LINK_PROBE=1）：
-        //   ① 6s 后投空盘帧（连投数帧以过 STABLE_FRAMES/emptyStreak 门槛）
-        //      → 期望日志 LINK_TT_RESET reason=empty-board
-        //   ② 16s 后向**主页面**投 linkCfgSync（模拟主界面改规则）
-        //      → 期望宿主转发 + 连线页 LINK_TT_RESET reason=rule-change ...
-        //   这两条正是用户报的「空盘要清置换表」「变规则不能顺利切换并评估」。
-        char pv2[8] = {0};
+                                                        char pv2[8] = {0};
         if (GetEnvironmentVariableA("GB_TEST_LINK_PROBE", pv2, sizeof(pv2)) && pv2[0] == '1') {
-          // ★ 2026-10-17 次序修正：**先**在盘面仍非空（4B4W）时切规则（→ 必须立即按新规则
-          //   重算一次，这才是用户说的「变规则不能顺利切换并评估」），**后**再投空盘帧
-          //   （→ 清置换表）。原先把空盘放在前面，等到切规则时盘面已空，
-          //   kickAnalyze 在空盘下什么都不做 ⇒ 压根证明不了「换规则会重算」。
-          SetTimer(h, kMainTimerTestLinkProbe2, 6000, nullptr);
+                                                  SetTimer(h, kMainTimerTestLinkProbe2, 6000, nullptr);
           SetTimer(h, kMainTimerTestLinkProbe, 16000, nullptr);
           LogMsg("[test] link probe armed (rule-sync @6s on non-empty board, empty-board @16s)");
         }
@@ -8530,9 +9695,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
       }
       if (w == kMainTimerTestLinkProbe) {
-        // 空盘帧连投 5 次（每次 400ms）：handleScan 的 busy 守卫会丢帧，
-        // emptyStreak 也要 ≥2 才进空盘分支。
-        static int s_emptyPost = 0;
+                        static int s_emptyPost = 0;
         std::string empt =
           "{\"type\":\"scan\",\"data\":{\"ok\":true,\"found\":true,\"size\":15,"
           "\"geometry\":{\"x_lines\":[100,140,180,220,260,300,340,380,420,460,500,540,580,620,660],"
@@ -8550,17 +9713,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       }
       if (w == kMainTimerTestLinkProbe2) {
         KillTimer(h, kMainTimerTestLinkProbe2);
-        // ★ 2026-10-17 修正：主界面改规则的**真实**路径是「页面主动发给宿主」
-        //   {type:'linkCfgSync',rule:N}（calc.js sel_rule.onchange → tellHost），
-        //   再由宿主 MsgHandler 转发给连线页。原来这里用 PostToPageSoon 把消息**投给
-        //   主页面**，可主页面根本没注册 onLinkHostMsg（那在 bootLink 里）⇒ 等于空投，
-        //   宿主的转发分支从没被走到，回归探针形同虚设。
-        //   现在改为往主页面**注入脚本**，复现页面真实的发送动作（真下拉 + 直发消息）。
-        if (g_webview) {
-          // ★ 2026-10-17：**取反**当前规则再切 —— 上一轮探针会把规则持久化进全局键
-          //   （gbcalc.rule.v1），下一轮连线页开局就已经是新规则 ⇒ 写死 rule=1 会变成
-          //   「没有变化」的空操作，探针静默失效（实测踩过）。
-          const char* inj =
+                                                        if (g_webview) {
+                                        const char* inj =
             "(function(){try{"
             "var e=document.getElementById('sel_rule');"
             "var cur=e?parseInt(e.value,10):0;if(!(cur===0||cur===1||cur===2))cur=0;"
@@ -8579,16 +9733,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
       }
       if (w == kMainTimerTestLinkCheck) {
-        // ★ 2026-10-16：周期探查（4s x6）——覆盖候选快速交付（~1-2s）与各兜底路径。
-        static int s_linkCheckCount = 0;
+                static int s_linkCheckCount = 0;
         if (g_linkWebview) {
           g_linkWebview->ExecuteScript(Utf8ToWide(
             "(function(){"
             "function t(id){var e=document.getElementById(id);return e?e.textContent:'';}"
             "var out={status:t('lkStatus').slice(0,120),"
-            "eval:t('__gb_st_eval').slice(0,40),"
-            "depth:t('__gb_st_depth').slice(0,20),"
-            "line:t('__gb_st_line').slice(0,60)};"
+            "eval:t('lk_s_eval').slice(0,40),"
+            "depth:t('lk_s_depth').slice(0,20),"
+            "speed:t('lk_s_speed').slice(0,40),"
+            "line:t('lk_s_nodes').slice(0,60)};"
             "return JSON.stringify(out);"
             "})()").c_str(), new EvalHandler());
           LogMsg("[test] link state check #" + std::to_string(s_linkCheckCount + 1) + " requested");
@@ -8611,9 +9765,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       COPYDATASTRUCT* cd = (COPYDATASTRUCT*)l;
       if (cd && cd->lpData && cd->cbData > 0) {
         std::string body((const char*)cd->lpData, (size_t)cd->cbData);
-        std::string msg = "{\"type\":\"external\",\"payload\":" + JsonQuote(body) + "}";
-        PostToPage(msg);
-        LogMsg("[ipc] WM_COPYDATA " + std::to_string(body.size()) + " bytes -> page");
+        if (body.rfind("FILE:", 0) == 0) {
+          std::string fm = OpenFileMsgFromPath(Utf8ToWide(body.substr(5)));
+          if (!fm.empty()) PostToPage(fm);
+          LogMsg("[ipc] WM_COPYDATA file -> page");
+        } else {
+          std::string msg = "{\"type\":\"external\",\"payload\":" + JsonQuote(body) + "}";
+          PostToPage(msg);
+          LogMsg("[ipc] WM_COPYDATA " + std::to_string(body.size()) + " bytes -> page");
+        }
       }
       SetForegroundWindow(h);
       return TRUE;
@@ -8630,7 +9790,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       return 0;
     case WM_DESTROY:
       SaveWinPos();
-      g_running.store(false);
+      CloseChartWindow();        g_running.store(false);
       PostQuitMessage(0);
       return 0;
     default:
@@ -8643,12 +9803,16 @@ static std::wstring WebView2UserDataDir() {
   wchar_t exePath[MAX_PATH] = {};
   GetModuleFileNameW(nullptr, exePath, MAX_PATH);
   std::wstring oldDir = std::wstring(exePath) + L".WebView2";   
+#ifdef GB_REVIEW_APP
+            std::wstring nu = Join(ExeDir(), L"GomokuReview resources");
+#else
   std::wstring nu = Join(ExeDir(), L"GomokuTrainer resources");
+#endif
   DWORD attr = GetFileAttributesW(oldDir.c_str());
   if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
     if (GetFileAttributesW(nu.c_str()) == INVALID_FILE_ATTRIBUTES) {
       if (MoveFileW(oldDir.c_str(), nu.c_str()))
-        LogMsg("[boot] migrated WebView2 user data dir -> GomokuTrainer resources");
+        LogMsg("[boot] migrated WebView2 user data dir -> " + WideToUtf8(nu));
       else
         LogMsg("[boot] old WebView2 dir in use, migration skipped (will retry next start)");
     }
@@ -8664,9 +9828,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   
   LogCpuSplitOnce();
-  nativeeng::EnsureJob();   
-                            
+  EnsureJob();                                   
   std::string argPayload;
+  std::wstring argCodeFile;
   {
     int nArgs = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &nArgs);
@@ -8674,11 +9838,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
       for (int i = 1; i < nArgs; ++i) {
         std::wstring a(argv[i]);
         if (a.rfind(L"--board=", 0) == 0) argPayload = WideToUtf8(a.substr(8));
+        else if (a.size() > 1 && a[0] != L'-' && IsCodeFilePath(a)) argCodeFile = a;
       }
       LocalFree(argv);
     }
   }
+#ifdef GB_REVIEW_APP
+  HANDLE mx = CreateMutexW(nullptr, FALSE, L"Global\\GomokuReviewApp_v1");
+#else
   HANDLE mx = CreateMutexW(nullptr, FALSE, L"Global\\GomokuTrainer_v1");
+#endif
   bool already = (mx && GetLastError() == ERROR_ALREADY_EXISTS);
   if (already) {
     HWND prev = FindWindowW(kCls, nullptr);
@@ -8688,6 +9857,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         cd.cbData = (DWORD)argPayload.size();
         cd.lpData = (void*)argPayload.data();
         SendMessageW(prev, WM_COPYDATA, (WPARAM)0, (LPARAM)&cd);
+      } else if (!argCodeFile.empty()) {
+        std::string fwd = "FILE:" + WideToUtf8(argCodeFile);
+        COPYDATASTRUCT cd = {};
+        cd.cbData = (DWORD)fwd.size();
+        cd.lpData = (void*)fwd.data();
+        SendMessageW(prev, WM_COPYDATA, (WPARAM)0, (LPARAM)&cd);
       }
       if (IsIconic(prev)) ShowWindow(prev, SW_RESTORE);
       SetForegroundWindow(prev);
@@ -8696,13 +9871,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     return 0;
   }
 
+        LoadUiPrefs();
+  static HBRUSH mainBgBrush = CreateSolidBrush(g_uiBg);
   WNDCLASSEXW wc = {};
   wc.cbSize = sizeof(wc);
   wc.lpfnWndProc = WndProc;
   wc.hInstance = hInst;
   wc.lpszClassName = kCls;
   wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-  wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+  wc.hbrBackground = mainBgBrush;
   wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));         
   wc.hIconSm = LoadIconW(hInst, MAKEINTRESOURCEW(1));
   RegisterClassExW(&wc);
@@ -8732,19 +9909,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (h < mh) h = mh;
   }
   
-  LoadUiPrefs();
-  // Load persisted engine prefs (threads/hash) before any engine is spawned, so
-  // CalcFullThreads/CalcHashFullKB start from the user's real choice.
-  LoadEnginePrefs();
-  g_hwnd = CreateWindowExW(0, kCls, kTitle,
+    // scan loop start from the user's real choice.
+  LoadLinkRecogPrefs();
+  LoadVisRecogPrefs();        g_hwnd = CreateWindowExW(0, kCls, kTitle,
                            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                            x, y, w, h, nullptr, nullptr, hInst, nullptr);
   if (!g_hwnd) { LogMsg("[boot] CreateWindowEx failed"); return 1; }
   ApplyDarkTitleBar(g_hwnd, g_uiDark);
+      DisableDwmTransitions(g_hwnd);
   ShowWindow(g_hwnd, maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
   
+#ifndef GB_REVIEW_APP
   PrewarmVisionServiceAsync();
-  UpdateWindow(g_hwnd);          
+#endif
+  UpdateWindow(g_hwnd);
+      if (!GbPageSplashMode()) ShowSplashLayer();
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x11
 #endif
@@ -8763,23 +9942,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
   std::wstring wv2udf = WebView2UserDataDir();
   
   ClearWebViewCache(wv2udf, "启动");
-  // ★ 2026-10-16：不再传 nullptr（= Chromium 桌面默认，节流最狠的一组）。
-  //   直接带上「不节流 + GPU 光栅」的 browser args；万一这套 args 让环境创建失败
-  //   （驱动/企业策略等），自动退回默认口径，保证 UI 一定能起来。
-  HRESULT hr = E_FAIL;
+        HRESULT hr = E_FAIL;
   {
     EnvOptions* opt = new EnvOptions(GbWv2BrowserArgs());
     LogMsg("[wv2] env create with args: " + WideToUtf8(opt->args()));
-    hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, wv2udf.c_str(), opt, new EnvHandler());
+    hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, wv2udf.c_str(), opt, new EnvHandler(true));
     if (FAILED(hr)) {
       char b[24] = {0};
       sprintf_s(b, "0x%08X", (unsigned)hr);
       LogMsg(std::string("[wv2] env create with args FAILED hr=") + b + " -> retry with defaults");
-      hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, wv2udf.c_str(), nullptr, new EnvHandler());
+      hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, wv2udf.c_str(), nullptr, new EnvHandler(false));
     }
   }
   LogBoot("wv2 env requested");
-
+    eng::Init();   
   std::thread([] {
     int delays[] = { 2500, 7000, 15000 };
     for (int i = 0; i < 3; i++) {
@@ -8788,13 +9964,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
       BoostWebViewPriority();
     }
   }).detach();
+#ifndef GB_REVIEW_APP
   std::thread(HttpHistoryServer).detach();
+#endif
   std::thread(InboxFileWatcher).detach();
 #ifdef GB_SUITE_ENGINE
   
   std::thread(EngineWatchdog).detach();
 #endif
-  if (!argPayload.empty()) {
+  if (!argCodeFile.empty()) {
+    std::string fm = OpenFileMsgFromPath(argCodeFile);
+    if (!fm.empty()) g_pending = fm;
+  } else if (!argPayload.empty()) {
     std::string msg = "{\"type\":\"external\",\"payload\":" + JsonQuote(argPayload) + "}";
     g_pending = msg;
   }
@@ -8805,19 +9986,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     DispatchMessageW(&msg);
   }
   g_running.store(false);
-  nativeeng::ShutdownAllEngines();   
-                                     
-  nativeeng::CloseJobHandle();
+  eng::Shutdown();
+  CloseJobHandle();
   
   KillOurChildProcesses("正常关闭");
-  
-  ClearWebViewCache(WebView2UserDataDir(), "退出");
-  
-  std::thread([] {
-    Sleep(1500);
-    if (UpdDirSize(WebView2UserDataDir()) >= kUpdCleanLimit) UpdSweepCacheDirs();
-  }).detach();
-  if (mx) CloseHandle(mx);
+        if (mx) CloseHandle(mx);
   CoUninitialize();
   return 0;
 }
